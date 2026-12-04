@@ -642,3 +642,12 @@ fixture BIN. No commit, push, tag, or release upload was made.
   OpenPort 2.0 bench transport and verified calibration writes are planned.
 - Verification: 5 focused tests, 554 workspace tests including fixtures,
   formatting clean, optimized build, and GUI smoke 21/21.
+
+## PR #2 follow-up: table context menu (beta.5)
+
+- Right-click selects the target table and cell before the menu evaluates
+  command availability. A click inside the selected range keeps that range.
+- Formatting, 555 workspace tests including fixtures, and the release build
+  passed. The Git Bash smoke wrapper reported early GUI exit (19/21). A
+  direct Windows launch with isolated APPDATA stayed live for 12 seconds and
+  closed cleanly with no stdout or stderr.

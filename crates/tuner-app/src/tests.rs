@@ -11475,6 +11475,51 @@ fn right_clicking_a_table_cell_selects_it_and_opens_the_cells_menu() {
 }
 
 #[test]
+fn right_clicking_inactive_destination_uses_its_paste_state_on_open() {
+    let xdf = XdfDocument::parse(TWO_TABLE_XDF).unwrap();
+    let mut app = TunerApp::headless();
+    app.workspace.set_documents(
+        Some(BinDocument::from_bytes(vec![10, 20])),
+        Some(xdf),
+        None,
+        None,
+    );
+    assert!(app.open_table("table:uid:map-a"));
+    let destination = app.active_table_key.clone().unwrap();
+    assert!(app.open_table("table:uid:map-b"));
+    let source = app.active_table_key.clone().unwrap();
+    app.compare.source_bin = Some(BinDocument::from_bytes(vec![30, 40]));
+    app.compare.selected_semantic_id = Some("table:uid:map-b".into());
+    app.compare.mode = CompareValueMode::Source;
+
+    assert!(app.focus_table(&source));
+    assert!(app
+        .command_block_reason(BuiltinCommand::PasteCells)
+        .is_some());
+    let context = egui::Context::default();
+    // Render the popup contents directly. egui hides the opening sizing pass.
+    let output = context.run_ui(egui::RawInput::default(), |ui| {
+        app.show_table_cell_menu(
+            ui,
+            &destination,
+            Some((0, 0)),
+            CompareValueMode::Destination,
+        );
+    });
+    let has_paste = rendered_text_contains(&output, "Paste Cells");
+    output.drop_without_applying_deltas();
+    assert!(has_paste);
+    assert_eq!(app.active_table_key.as_deref(), Some(destination.as_str()));
+    assert_eq!(
+        app.workspace.selected_semantic_id.as_deref(),
+        Some("table:uid:map-a")
+    );
+    assert!(app
+        .command_block_reason(BuiltinCommand::PasteCells)
+        .is_none());
+}
+
+#[test]
 fn table_window_routes_primary_drag_to_a_rectangular_selection() {
     let (xdf, bin) = column_major_fixture();
     let mut app = TunerApp::headless();

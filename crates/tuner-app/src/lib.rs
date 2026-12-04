@@ -14525,6 +14525,29 @@ impl TunerApp {
         self.show_cells_menu_for_mode(ui, mode);
     }
 
+    fn show_table_cell_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        key: &str,
+        opening_cell: Option<(usize, usize)>,
+        mode: CompareValueMode,
+    ) {
+        if let Some((row, column)) = opening_cell {
+            // The menu's command guards read the active table and selection.
+            if self.active_table_key.as_deref() != Some(key) {
+                self.focus_table(key);
+            }
+            if !self
+                .workspace
+                .selected_cell_range()
+                .is_some_and(|selection| selection.contains(row, column))
+            {
+                let _ = self.workspace.select_cell(row, column);
+            }
+        }
+        self.show_cells_menu_for_mode(ui, mode);
+    }
+
     fn show_cells_menu_for_mode(&mut self, ui: &mut egui::Ui, mode: CompareValueMode) {
         let selection_count = self
             .workspace
@@ -16813,7 +16836,7 @@ impl TunerApp {
         let mut undo_requested = false;
         let mut redo_requested = false;
         let mut compare_mode_request = None;
-        let mut context_menu_cell = None;
+        let mut cell_context_clicked = false;
         let mut zoom_percent = table.memory.zoom_percent.clamp(50, 200);
         let mut decimal_places = table.memory.decimal_places.clamp(0, 8);
         let mut coloring = table.memory.coloring.clone();
@@ -17591,11 +17614,15 @@ impl TunerApp {
                                             if response.clicked() {
                                                 cell_clicked = Some((row, column));
                                             }
-                                            if response.secondary_clicked() {
-                                                context_menu_cell = Some((row, column));
-                                            }
+                                            let opening = response.secondary_clicked();
+                                            cell_context_clicked |= opening;
                                             response.context_menu(|ui| {
-                                                self.show_cells_menu_for_mode(ui, compare_mode)
+                                                self.show_table_cell_menu(
+                                                    ui,
+                                                    key,
+                                                    opening.then_some((row, column)),
+                                                    compare_mode,
+                                                )
                                             });
                                         }
                                         ui.end_row();
@@ -17732,7 +17759,7 @@ impl TunerApp {
             || axis_clicked.is_some()
             || cell_clicked.is_some()
             || drag_selection.is_some()
-            || context_menu_cell.is_some();
+            || cell_context_clicked;
         if window_interacted {
             if self.active_table_key.as_deref() != Some(key)
                 || self.project_preferences.dock_state.focused()
@@ -17760,15 +17787,6 @@ impl TunerApp {
                 self.focus_table(key);
             }
             let _ = self.workspace.select_cell(cell.0, cell.1);
-        }
-        if let Some((row, column)) = context_menu_cell {
-            let preserve_selection = self
-                .workspace
-                .selected_cell_range()
-                .is_some_and(|selection| selection.contains(row, column));
-            if !preserve_selection {
-                let _ = self.workspace.select_cell(row, column);
-            }
         }
         if copy_all_requested {
             if compare_mode == CompareValueMode::Source {
