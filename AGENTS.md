@@ -651,3 +651,13 @@ fixture BIN. No commit, push, tag, or release upload was made.
   passed. The Git Bash smoke wrapper reported early GUI exit (19/21). A
   direct Windows launch with isolated APPDATA stayed live for 12 seconds and
   closed cleanly with no stdout or stderr.
+
+## PR #2 audit follow-up: transfer scope (beta.6)
+
+- The JSONL API rejects malformed `selected` input. Omitted selection means
+  all eligible parameters, while an empty list means none. Plan IDs use
+  versioned, length-prefixed inputs and require re-planning after upgrade.
+- Verification: 557 fixture-inclusive workspace tests, release builds for app,
+  CLI and API, and 17 CLI/API smoke checks passed. A direct beta.6 window and
+  explicit close check passed. The 12-second GUI check exited early with
+  status zero.

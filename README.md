@@ -79,6 +79,10 @@ BIN and XDF files.
 - `tuner-transfer`: exact-XDF-gated semantic transfer planning, compatibility checks, address-review gates, overlap/conflict detection, stale-hash protection, and atomic application.
 - `tuner-cli`: JSON-result, scriptable commands for inspection, comparison, and one-byte edit/export workflows.
 - `tuner-api`: local JSONL agent process over stdin/stdout with capability discovery, inspection, comparison, dry-run planning, and explicit edit/export requests.
+  For transfer requests, omit `selected` to include all eligible parameters,
+  or supply an array of parameter IDs. An empty array selects no parameters.
+  Regenerate pending transfer plans when upgrading to beta.6 because the plan ID
+  encoding changed.
 - `tuner-app`: native `egui` desktop shell with independent BIN/XDF loading,
   safe cell editing, undo/redo, Save As, layout/theme/density controls,
   command-palette shortcuts, category-first parameter browsing, favorites and
