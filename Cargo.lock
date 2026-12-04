@@ -2045,10 +2045,11 @@ dependencies = [
 
 [[package]]
 name = "tuner-app"
-version = "0.1.6-beta.6"
+version = "0.1.6-beta.7"
 dependencies = [
  "arboard",
  "eframe",
+ "getrandom",
  "image",
  "rfd",
  "serde",
@@ -2057,6 +2058,7 @@ dependencies = [
  "tuner-core",
  "tuner-transfer",
  "tuner-xdf",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

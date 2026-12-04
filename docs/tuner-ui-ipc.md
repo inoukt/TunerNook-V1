@@ -5,7 +5,9 @@ For user-led agent setup, task approval, raw-read authorization, and Save As con
 TunerNook exposes a local-only JSONL bridge for development tools and AI agents. It binds to
 `127.0.0.1` on an ephemeral port and writes the port plus a per-launch token to
 `ui-ipc-v1.json` beside the normal TunerNook settings file. The bridge is not reachable from
-other machines.
+other machines. The token uses 256 bits of operating-system randomness. The
+manifest is created with owner-only access and replaces the previous directory
+entry. On Windows the settings volume must support persistent ACLs.
 
 Read the manifest, connect to its `host` and `port`, and send one JSON object per line. Every
 request must include the manifest `protocol` and `token`:
@@ -13,6 +15,10 @@ request must include the manifest `protocol` and `token`:
 ```json
 {"protocol":"tuner-ui/v1","token":"…","request_id":"1","action":"state"}
 ```
+
+The listener admits up to eight concurrent connections. Each JSONL payload
+can be up to 1,000,000 bytes, excluding an optional UTF-8 BOM and line ending.
+An oversized frame closes that connection after an error response.
 
 The first useful calls are:
 

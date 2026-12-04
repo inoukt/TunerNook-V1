@@ -1,23 +1,23 @@
-use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc,
 };
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use crate::AgentTaskCommand;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tuner_core::sha256_hex;
 
 pub(crate) const UI_IPC_PROTOCOL: &str = "tuner-ui/v1";
 const MAX_REQUEST_BYTES: usize = 1_000_000;
+const MAX_CONNECTIONS: usize = 8;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -284,7 +284,7 @@ impl UiIpcServer {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
-        let token = make_token(port);
+        let token = make_token()?;
         let endpoint = UiIpcEndpoint {
             protocol: UI_IPC_PROTOCOL.to_string(),
             host: "127.0.0.1".to_string(),
@@ -348,16 +348,50 @@ impl Drop for UiIpcServer {
     }
 }
 
-fn make_token(port: u16) -> String {
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    sha256_hex(format!("{}:{port}:{timestamp}", process::id()).as_bytes())
+fn make_token() -> io::Result<String> {
+    use std::fmt::Write as _;
+
+    let mut bytes = [0; 32];
+    getrandom::fill(&mut bytes).map_err(io::Error::other)?;
+    let mut token = String::with_capacity(64);
+    for byte in bytes {
+        write!(token, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    Ok(token)
 }
 
 fn normalized_request_line(line: &str) -> &str {
     line.strip_prefix('\u{feff}').unwrap_or(line)
+}
+
+fn read_request_frame<'a>(
+    reader: &mut impl BufRead,
+    buffer: &'a mut Vec<u8>,
+) -> io::Result<Option<&'a str>> {
+    buffer.clear();
+    // Allow a UTF-8 BOM and CRLF, plus one byte to detect an oversized frame.
+    const READ_LIMIT: u64 = MAX_REQUEST_BYTES as u64 + 6;
+    let read = reader.take(READ_LIMIT).read_until(b'\n', buffer)?;
+    if read == 0 {
+        return Ok(None);
+    }
+    let mut payload = buffer.as_slice();
+    if let Some(without_lf) = payload.strip_suffix(b"\n") {
+        payload = without_lf.strip_suffix(b"\r").unwrap_or(without_lf);
+    }
+    let size = payload
+        .strip_prefix(b"\xef\xbb\xbf")
+        .unwrap_or(payload)
+        .len();
+    if size > MAX_REQUEST_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Request exceeds the {MAX_REQUEST_BYTES}-byte limit."),
+        ));
+    }
+    let text = std::str::from_utf8(payload)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    Ok(Some(normalized_request_line(text)))
 }
 
 fn write_endpoint(endpoint: &UiIpcEndpoint) -> io::Result<()> {
@@ -365,12 +399,144 @@ fn write_endpoint(endpoint: &UiIpcEndpoint) -> io::Result<()> {
         fs::create_dir_all(parent)?;
     }
     let contents = serde_json::to_vec_pretty(endpoint).map_err(io::Error::other)?;
-    fs::write(&endpoint.manifest_path, contents)
+    // Replace the directory entry instead of opening the old destination.
+    let staged = endpoint
+        .manifest_path
+        .with_file_name(format!(".tunernook-endpoint-{}.tmp", make_token()?));
+    let mut file = create_private_file(&staged)?;
+    let written = file.write_all(&contents);
+    drop(file);
+    let result = written.and_then(|()| fs::rename(&staged, &endpoint.manifest_path));
+    if result.is_err() {
+        let _ = fs::remove_file(staged);
+    }
+    result
+}
+
+#[cfg(unix)]
+fn create_private_file(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+#[cfg(windows)]
+fn create_private_file(path: &Path) -> io::Result<File> {
+    use std::os::windows::{
+        ffi::OsStrExt,
+        io::{AsRawHandle, FromRawHandle},
+    };
+    use std::ptr::null_mut;
+    use windows_sys::Win32::{
+        Foundation::{LocalFree, GENERIC_WRITE, INVALID_HANDLE_VALUE},
+        Security::{
+            Authorization::{
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+            },
+            SECURITY_ATTRIBUTES,
+        },
+        Storage::FileSystem::{
+            CreateFileW, GetVolumeInformationByHandleW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL,
+        },
+        System::SystemServices::FILE_PERSISTENT_ACLS,
+    };
+
+    let full_path = fs::canonicalize(path.parent().unwrap_or_else(|| Path::new(".")))?.join(
+        path.file_name()
+            .expect("staged endpoint must have a file name"),
+    );
+    let wide_path: Vec<u16> = full_path.as_os_str().encode_wide().collect();
+    if wide_path.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path contains NUL",
+        ));
+    }
+    let wide_path: Vec<u16> = wide_path.into_iter().chain([0]).collect();
+    // A protected DACL grants full access only to the file owner.
+    let dacl: Vec<u16> = "D:P(A;;FA;;;OW)".encode_utf16().chain([0]).collect();
+    let mut descriptor = null_mut();
+    // SAFETY: Both strings are NUL-terminated, the descriptor and security
+    // attributes outlive CreateFileW, and each resource has a single owner.
+    let file = unsafe {
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            dacl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            null_mut(),
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let security = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor,
+            bInheritHandle: 0,
+        };
+        let handle = CreateFileW(
+            wide_path.as_ptr(),
+            GENERIC_WRITE,
+            0,
+            &security,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            null_mut(),
+        );
+        let result = if handle == INVALID_HANDLE_VALUE {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(File::from_raw_handle(handle))
+        };
+        LocalFree(descriptor);
+        result
+    }?;
+    let mut flags = 0;
+    // SAFETY: The file stays open; only the flags output pointer is non-null.
+    let status = unsafe {
+        GetVolumeInformationByHandleW(
+            file.as_raw_handle(),
+            null_mut(),
+            0,
+            null_mut(),
+            null_mut(),
+            &mut flags,
+            null_mut(),
+            0,
+        )
+    };
+    if status == 0 || flags & FILE_PERSISTENT_ACLS == 0 {
+        let error = if status == 0 {
+            io::Error::last_os_error()
+        } else {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "NookLink requires a filesystem that preserves Windows ACLs",
+            )
+        };
+        drop(file);
+        let _ = fs::remove_file(full_path);
+        return Err(error);
+    }
+    Ok(file)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn create_private_file(_path: &Path) -> io::Result<File> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Cannot create a private NookLink endpoint on this platform.",
+    ))
 }
 
 fn remove_endpoint_if_owned(endpoint: &UiIpcEndpoint) -> io::Result<()> {
-    let owned = fs::read_to_string(&endpoint.manifest_path)
+    let owned = fs::symlink_metadata(&endpoint.manifest_path)
         .ok()
+        .filter(|metadata| metadata.file_type().is_file())
+        .and_then(|_| fs::read_to_string(&endpoint.manifest_path).ok())
         .and_then(|contents| serde_json::from_str::<UiIpcEndpoint>(&contents).ok())
         .is_some_and(|current| current.token == endpoint.token && current.pid == endpoint.pid);
     if owned {
@@ -379,21 +545,45 @@ fn remove_endpoint_if_owned(endpoint: &UiIpcEndpoint) -> io::Result<()> {
     Ok(())
 }
 
+struct ConnectionSlot(Arc<AtomicUsize>);
+
+impl ConnectionSlot {
+    fn acquire(count: &Arc<AtomicUsize>) -> Option<Self> {
+        count
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |active| {
+                (active < MAX_CONNECTIONS).then_some(active + 1)
+            })
+            .ok()?;
+        Some(Self(Arc::clone(count)))
+    }
+}
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 fn accept_loop(
     listener: TcpListener,
     sender: Sender<UiIpcCall>,
     token: String,
     stop: Arc<AtomicBool>,
 ) {
+    let connection_count = Arc::new(AtomicUsize::new(0));
     while !stop.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((stream, _)) => {
+                let Some(slot) = ConnectionSlot::acquire(&connection_count) else {
+                    continue;
+                };
                 let connection_sender = sender.clone();
                 let connection_token = token.clone();
                 let connection_stop = Arc::clone(&stop);
                 let _ = thread::Builder::new()
                     .name("tunernook-ui-ipc-client".to_string())
                     .spawn(move || {
+                        let _slot = slot;
                         serve_connection(
                             stream,
                             connection_sender,
@@ -420,15 +610,15 @@ fn serve_connection(
     let _ = stream.set_read_timeout(Some(RESPONSE_TIMEOUT));
     let _ = stream.set_write_timeout(Some(RESPONSE_TIMEOUT));
     let mut reader = BufReader::new(stream);
-    let mut line = String::new();
+    let mut line = Vec::new();
 
     loop {
         if stop.load(Ordering::Acquire) {
             break;
         }
-        line.clear();
-        let bytes_read = match reader.read_line(&mut line) {
-            Ok(bytes_read) => bytes_read,
+        let request_line = match read_request_frame(&mut reader, &mut line) {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
             Err(error) => {
                 let response = UiIpcResponse::error(
                     None,
@@ -439,22 +629,10 @@ fn serve_connection(
                 break;
             }
         };
-        if bytes_read == 0 {
-            break;
-        }
-        let request_line = normalized_request_line(&line);
-        let response = if request_line.len() > MAX_REQUEST_BYTES {
-            UiIpcResponse::error(
-                None,
-                "request",
-                format!("Request exceeds the {MAX_REQUEST_BYTES}-byte limit."),
-            )
-        } else {
-            match serde_json::from_str::<UiIpcRequest>(request_line) {
-                Ok(request) => authenticate_and_enqueue(request, &sender, &token, &stop),
-                Err(error) => {
-                    UiIpcResponse::error(None, "request", format!("Invalid JSONL request: {error}"))
-                }
+        let response = match serde_json::from_str::<UiIpcRequest>(request_line) {
+            Ok(request) => authenticate_and_enqueue(request, &sender, &token, &stop),
+            Err(error) => {
+                UiIpcResponse::error(None, "request", format!("Invalid JSONL request: {error}"))
             }
         };
         let write_result = write_response(reader.get_mut(), &response);
@@ -542,7 +720,7 @@ mod tests {
         let manifest = std::env::temp_dir().join(format!(
             "tunernook-ui-ipc-test-{}-{}.json",
             process::id(),
-            make_token(0)
+            make_token().unwrap()
         ));
         let server = UiIpcServer::start(manifest.clone()).unwrap();
         let endpoint = server.endpoint().clone();
@@ -641,6 +819,127 @@ mod tests {
         assert_eq!(response["message"], "pong");
         drop(server);
         assert!(!manifest.exists());
+    }
+
+    #[test]
+    fn request_frame_stops_at_the_limit_without_reading_the_rest() {
+        let mut source = io::Cursor::new(vec![b' '; MAX_REQUEST_BYTES + 32]);
+        let mut buffer = Vec::new();
+        let result = read_request_frame(&mut source, &mut buffer);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(source.position() <= (MAX_REQUEST_BYTES + 6) as u64);
+    }
+
+    #[test]
+    fn request_frame_accepts_bom_and_crlf_at_payload_limit() {
+        let mut bytes = b"\xef\xbb\xbf".to_vec();
+        bytes.extend(std::iter::repeat_n(b' ', MAX_REQUEST_BYTES));
+        bytes.extend_from_slice(b"\r\nx\n");
+        let mut source = io::Cursor::new(bytes);
+        let mut buffer = Vec::new();
+        assert_eq!(
+            read_request_frame(&mut source, &mut buffer)
+                .unwrap()
+                .unwrap()
+                .len(),
+            MAX_REQUEST_BYTES
+        );
+        assert_eq!(
+            read_request_frame(&mut source, &mut buffer).unwrap(),
+            Some("x")
+        );
+        assert_eq!(read_request_frame(&mut source, &mut buffer).unwrap(), None);
+    }
+
+    #[test]
+    fn connection_slots_are_bounded_and_released() {
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut slots = (0..MAX_CONNECTIONS)
+            .map(|_| ConnectionSlot::acquire(&count).expect("available slot"))
+            .collect::<Vec<_>>();
+        assert!(ConnectionSlot::acquire(&count).is_none());
+        drop(slots.pop());
+        assert!(ConnectionSlot::acquire(&count).is_some());
+    }
+
+    #[test]
+    fn endpoint_manifest_replaces_the_path_without_rewriting_a_linked_file() {
+        let dir =
+            std::env::temp_dir().join(format!("tunernook-manifest-{}", make_token().unwrap()));
+        fs::create_dir(&dir).unwrap();
+        let original = dir.join("original");
+        let manifest = dir.join("endpoint.json");
+        fs::write(&original, b"untouched").unwrap();
+        fs::hard_link(&original, &manifest).unwrap();
+        let server = UiIpcServer::start(manifest.clone()).unwrap();
+        let preserved = fs::read(&original).unwrap();
+        let endpoint = fs::read(&manifest).unwrap();
+        #[cfg(windows)]
+        assert_private_windows_manifest(&manifest);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&manifest).unwrap().permissions().mode() & 0o077,
+                0
+            );
+        }
+        drop(server);
+        fs::remove_file(original).unwrap();
+        fs::remove_dir(dir).unwrap();
+        assert_eq!(preserved, b"untouched");
+        let endpoint: UiIpcEndpoint = serde_json::from_slice(&endpoint).unwrap();
+        assert_eq!(endpoint.token.len(), 64);
+        assert!(endpoint.token.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    }
+
+    #[cfg(windows)]
+    fn assert_private_windows_manifest(path: &Path) {
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr::null_mut;
+        use windows_sys::Win32::{
+            Foundation::LocalFree,
+            Security::{
+                Authorization::{
+                    ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW,
+                    SDDL_REVISION_1, SE_FILE_OBJECT,
+                },
+                DACL_SECURITY_INFORMATION,
+            },
+        };
+
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut descriptor = null_mut();
+        let mut text = null_mut();
+        let mut len = 0;
+        // SAFETY: The path is NUL-terminated, output pointers are valid, and
+        // successful calls return allocations that are freed with LocalFree.
+        let sddl = unsafe {
+            let status = GetNamedSecurityInfoW(
+                wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                &mut descriptor,
+            );
+            assert_eq!(status, 0);
+            let converted = ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                descriptor,
+                SDDL_REVISION_1,
+                DACL_SECURITY_INFORMATION,
+                &mut text,
+                &mut len,
+            );
+            LocalFree(descriptor);
+            assert_ne!(converted, 0);
+            let value = String::from_utf16_lossy(std::slice::from_raw_parts(text, len as usize));
+            LocalFree(text.cast());
+            value
+        };
+        assert_eq!(sddl.trim_end_matches('\0'), "D:P(A;;FA;;;OW)");
     }
 
     #[test]

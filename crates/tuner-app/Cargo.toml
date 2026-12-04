@@ -1,12 +1,13 @@
 [package]
 name = "tuner-app"
-version = "0.1.6-beta.6"
+version = "0.1.6-beta.7"
 edition = "2021"
 license = "MIT"
 
 [dependencies]
 arboard = { version = "3.6.1", default-features = false }
 eframe = { version = "0.36.2", default-features = false, features = ["default_fonts", "glow"] }
+getrandom = "0.4.3"
 image = { version = "0.25.10", default-features = false, features = ["bmp", "jpeg", "png"] }
 rfd = { version = "0.17.2", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
@@ -15,3 +16,6 @@ tuner-core = { path = "../tuner-core" }
 tuner-cal = { path = "../tuner-cal" }
 tuner-xdf = { path = "../tuner-xdf" }
 tuner-transfer = { path = "../tuner-transfer" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_SystemServices"] }

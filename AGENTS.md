@@ -661,3 +661,13 @@ fixture BIN. No commit, push, tag, or release upload was made.
   CLI and API, and 17 CLI/API smoke checks passed. A direct beta.6 window and
   explicit close check passed. The 12-second GUI check exited early with
   status zero.
+
+## Issue #3 follow-up: NookLink listener (beta.7)
+
+- NookLink gets its bearer token from the OS random source. It publishes an
+  owner-only manifest by replacing the destination entry, with persistent ACLs
+  required on Windows.
+- The listener accepts eight concurrent connections and reads at most one
+  bounded frame per request before authentication. The protocol is unchanged.
+- Verification: 561 fixture-inclusive workspace tests, optimized app build,
+  and 17 headless CLI/API smoke checks passed. No GUI was opened for this pass.
