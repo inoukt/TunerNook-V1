@@ -433,20 +433,39 @@ impl AgentTaskStore {
         Ok(())
     }
 
+    pub fn raw_read_is_authorized(
+        &mut self,
+        task_id: &str,
+        current: &DocumentIdentity,
+    ) -> Result<bool, AgentTaskError> {
+        let record = self.running_record_mut(task_id)?;
+        if current.bin_sha256.is_none() || &record.document_identity != current {
+            clear_raw_read_authorization(record);
+            return Err(task_error("The active BIN/XDF or workspace revision differs from the task source; start a new task."));
+        }
+        Ok(record.raw_read_authorized)
+    }
+
     pub fn allow_raw_reads(
         &mut self,
         task_id: &str,
-        current_bin_sha256: &str,
+        current: &DocumentIdentity,
     ) -> Result<(), AgentTaskError> {
+        self.raw_read_is_authorized(task_id, current)?;
         let record = self.running_record_mut(task_id)?;
-        if record.document_identity.bin_sha256.as_deref() != Some(current_bin_sha256) {
-            return Err(task_error(
-                "active BIN identity does not match the task source",
-            ));
-        }
         record.raw_read_authorization_pending = false;
         record.raw_read_authorized = true;
         Ok(())
+    }
+
+    pub fn revoke_stale_raw_reads(&mut self, workspace_data_revision: u64) {
+        for record in self.records.values_mut() {
+            if record.status == AgentTaskStatus::Running
+                && record.document_identity.workspace_data_revision != workspace_data_revision
+            {
+                clear_raw_read_authorization(record);
+            }
+        }
     }
 
     pub fn submit(&mut self, task_id: &str, report: AgentReport) -> Result<(), AgentTaskError> {
@@ -607,9 +626,14 @@ fn validate_report_capability(
             "XDF definition operations require the xdf_authoring capability",
         ));
     }
-    if capability == AgentCapability::XdfAuthoring && cell_operation {
+    if cell_operation
+        && !matches!(
+            capability,
+            AgentCapability::TuningHelp | AgentCapability::AutomationEditing
+        )
+    {
         return Err(task_error(
-            "xdf_authoring tasks cannot propose BIN cell writes",
+            "BIN cell writes require the tuning_help or automation_editing capability",
         ));
     }
     if xdf_operation && report.operations.len() != 1 {
@@ -618,6 +642,14 @@ fn validate_report_capability(
         ));
     }
     for operation in &report.operations {
+        if let ProposedOperation::SetEngineeringCell {
+            engineering_value, ..
+        } = operation
+        {
+            if !engineering_value.is_finite() {
+                return Err(task_error("proposed engineering values must be finite"));
+            }
+        }
         if let ProposedOperation::XdfAuthoring { operations } = operation {
             if operations.is_empty() || operations.len() > MAX_XDF_PROPOSAL_OPERATIONS {
                 return Err(task_error(
@@ -789,9 +821,13 @@ mod tests {
     }
 
     fn start(tasks: &mut AgentTaskStore) -> String {
+        start_with_capability(tasks, AgentCapability::Diagnostics)
+    }
+
+    fn start_with_capability(tasks: &mut AgentTaskStore, capability: AgentCapability) -> String {
         let id = tasks
             .start(
-                AgentCapability::Diagnostics,
+                capability,
                 "inspect mappings".into(),
                 DocumentIdentity::default(),
             )
@@ -871,9 +907,47 @@ mod tests {
     }
 
     #[test]
+    fn bin_edit_proposals_require_a_write_capability_and_finite_values() {
+        for (capability, value, accepted) in [
+            (AgentCapability::Diagnostics, 1.0, false),
+            (AgentCapability::ReverseEngineeringSearch, 1.0, false),
+            (AgentCapability::XdfAuthoring, 1.0, false),
+            (AgentCapability::TuningHelp, 1.0, true),
+            (AgentCapability::AutomationEditing, 1.0, true),
+            (AgentCapability::TuningHelp, f64::NAN, false),
+            (AgentCapability::AutomationEditing, f64::INFINITY, false),
+        ] {
+            let mut tasks = AgentTaskStore::default();
+            let id = tasks
+                .start(capability, "inspect".into(), DocumentIdentity::default())
+                .unwrap();
+            tasks.approve_start(&id, AgentTaskLevel::Quick).unwrap();
+            let mut report = empty_report();
+            report
+                .operations
+                .push(ProposedOperation::SetEngineeringCell {
+                    semantic_id: "fuel-map".into(),
+                    row: 0,
+                    column: 0,
+                    engineering_value: value,
+                });
+            assert_eq!(
+                tasks.submit(&id, report).is_ok(),
+                accepted,
+                "{capability:?}, {value}"
+            );
+            if !accepted {
+                let record = tasks.poll(&id).unwrap();
+                assert_eq!(record.status, AgentTaskStatus::Running);
+                assert!(record.report.is_none());
+            }
+        }
+    }
+
+    #[test]
     fn accepted_edit_proposal_can_be_marked_applied() {
         let mut tasks = AgentTaskStore::default();
-        let id = start(&mut tasks);
+        let id = start_with_capability(&mut tasks, AgentCapability::TuningHelp);
         let mut report = empty_report();
         report
             .operations
@@ -917,7 +991,7 @@ mod tests {
     #[test]
     fn accepted_proposal_rejects_late_agent_updates_before_and_after_apply() {
         let mut tasks = AgentTaskStore::default();
-        let id = start(&mut tasks);
+        let id = start_with_capability(&mut tasks, AgentCapability::AutomationEditing);
         let mut report = empty_report();
         report
             .operations
@@ -1039,11 +1113,18 @@ mod tests {
         assert!(tasks.request_raw_read_authorization(&id).is_err());
         tasks.approve_start(&id, AgentTaskLevel::Quick).unwrap();
         tasks.request_raw_read_authorization(&id).unwrap();
-        assert!(tasks.allow_raw_reads(&id, "different-hash").is_err());
+        let captured = tasks.poll(&id).unwrap().document_identity.clone();
+        let wrong = DocumentIdentity {
+            xdf_sha256: Some("different-xdf".into()),
+            ..captured.clone()
+        };
+        assert!(tasks.allow_raw_reads(&id, &wrong).is_err());
+        assert!(!tasks.poll(&id).unwrap().raw_read_authorization_pending);
+        tasks.request_raw_read_authorization(&id).unwrap();
         let pending = tasks.poll(&id).unwrap();
         assert!(pending.raw_read_authorization_pending);
         assert!(!pending.raw_read_authorized);
-        tasks.allow_raw_reads(&id, "captured-hash").unwrap();
+        tasks.allow_raw_reads(&id, &captured).unwrap();
         let authorized = tasks.poll(&id).unwrap();
         assert!(!authorized.raw_read_authorization_pending);
         assert!(authorized.raw_read_authorized);
@@ -1064,7 +1145,8 @@ mod tests {
             )
             .unwrap();
         tasks.approve_start(&id, AgentTaskLevel::Quick).unwrap();
-        tasks.allow_raw_reads(&id, "captured-hash").unwrap();
+        let captured = tasks.poll(&id).unwrap().document_identity.clone();
+        tasks.allow_raw_reads(&id, &captured).unwrap();
         tasks.cancel(&id).unwrap();
         let record = tasks.poll(&id).unwrap();
         assert!(!record.raw_read_authorization_pending);
@@ -1088,7 +1170,8 @@ mod tests {
         tasks
             .approve_start(&failed_id, AgentTaskLevel::Quick)
             .unwrap();
-        tasks.allow_raw_reads(&failed_id, "captured-hash").unwrap();
+        let captured = tasks.poll(&failed_id).unwrap().document_identity.clone();
+        tasks.allow_raw_reads(&failed_id, &captured).unwrap();
         tasks.fail(&failed_id, "failed".into()).unwrap();
         let failed = tasks.poll(&failed_id).unwrap();
         assert!(!failed.raw_read_authorization_pending);
@@ -1244,7 +1327,7 @@ mod tests {
         let mut tasks = AgentTaskStore::default();
         let id = tasks
             .start(
-                AgentCapability::Diagnostics,
+                AgentCapability::TuningHelp,
                 "secret goal token".into(),
                 DocumentIdentity {
                     bin_sha256: Some("bin-hash".into()),

@@ -2023,8 +2023,8 @@ fn ui_ipc_agent_task_read_bin_bytes_is_bounded_and_exact() {
         .unwrap();
     read.task_id = Some(id.clone());
     assert!(!app.handle_ui_ipc_request(&read).ok);
-    let bin_hash = sha256_hex(app.workspace.bin.as_ref().unwrap().bytes());
-    app.agent_tasks.allow_raw_reads(&id, &bin_hash).unwrap();
+    let current = app.current_agent_document_identity();
+    app.agent_tasks.allow_raw_reads(&id, &current).unwrap();
     let response = app.handle_ui_ipc_request(&read);
     assert!(response.ok, "{}", response.message);
     assert_eq!(
@@ -2038,6 +2038,57 @@ fn ui_ipc_agent_task_read_bin_bytes_is_bounded_and_exact() {
     }
     read.path = Some(PathBuf::from("other.bin"));
     assert!(!app.handle_ui_ipc_request(&read).ok);
+}
+
+#[test]
+fn nooklink_xdf_switch_revokes_pending_and_granted_raw_reads() {
+    let (xdf, bin) = column_major_fixture();
+    let mut app = TunerApp::headless();
+    app.workspace
+        .set_documents(Some(bin.clone()), Some(xdf), None, None);
+    let start = agent_ipc_request(json!({
+        "action":"agent_task",
+        "agent_task":{"kind":"start","capability":"diagnostics","goal":"inspect"}
+    }));
+    let mut tasks = Vec::new();
+    for _ in 0..2 {
+        let id = app.handle_ui_ipc_request(&start).data.unwrap()["task_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        app.agent_tasks
+            .approve_start(&id, AgentTaskLevel::Quick)
+            .unwrap();
+        app.agent_tasks.request_raw_read_authorization(&id).unwrap();
+        tasks.push(id);
+    }
+    app.challenge_nooklink_raw_read(&tasks[0]);
+    let answer = app
+        .nooklink_challenge
+        .as_ref()
+        .unwrap()
+        .expected_answer
+        .to_string();
+    assert!(app.complete_nooklink_challenge(&answer));
+    app.challenge_nooklink_raw_read(&tasks[1]);
+    let stale_answer = app
+        .nooklink_challenge
+        .as_ref()
+        .unwrap()
+        .expected_answer
+        .to_string();
+    app.workspace.set_documents(Some(bin), None, None, None);
+    let response = app.handle_ui_ipc_request(&agent_ipc_request(json!({
+        "action":"read_bin_bytes","task_id":tasks[0],"byte_offset":0,"byte_length":1
+    })));
+    assert!(!response.ok);
+    assert!(response.data.is_none());
+    for id in &tasks {
+        let record = app.agent_tasks.poll(id).unwrap();
+        assert!(!record.raw_read_authorized);
+        assert!(!record.raw_read_authorization_pending);
+    }
+    assert!(!app.complete_nooklink_challenge(&stale_answer));
 }
 
 #[test]
@@ -2139,22 +2190,18 @@ fn ui_ipc_raw_bin_reads_require_task_authorization_and_unchanged_identity() {
     assert!(record.raw_read_authorization_pending);
     assert!(!record.raw_read_authorized);
 
-    app.agent_tasks
-        .allow_raw_reads(&task_id, "different-hash")
-        .unwrap_err();
+    let current = app.current_agent_document_identity();
     app.workspace.bin = Some(BinDocument::from_bytes(vec![0xff, 0xee, 0xdd, 0xcc]));
     let changed_bin_read = app.handle_ui_ipc_request(&request);
     assert!(!changed_bin_read.ok);
     assert!(changed_bin_read.data.is_none());
-    let changed_hash = sha256_hex(app.workspace.bin.as_ref().unwrap().bytes());
+    let changed = app.current_agent_document_identity();
     app.agent_tasks
-        .allow_raw_reads(&task_id, &changed_hash)
+        .allow_raw_reads(&task_id, &changed)
         .unwrap_err();
 
     app.workspace.bin = Some(BinDocument::from_bytes(original_bytes));
-    app.agent_tasks
-        .allow_raw_reads(&task_id, &original_hash)
-        .unwrap();
+    app.agent_tasks.allow_raw_reads(&task_id, &current).unwrap();
     let response = app.handle_ui_ipc_request(&request);
     assert!(response.ok, "{}", response.message);
     assert_eq!(
@@ -8090,7 +8137,7 @@ fn debug_report_shows_decision_safe_ranges_and_applied_operation() {
     app.project_identity = Some("debug-history-bin".into());
     app.project_preferences = ProjectPreferences::for_identity("debug-history-bin");
     let start = agent_ipc_request(json!({"action":"agent_task","agent_task":{
-        "kind":"start","capability":"diagnostics","goal":SECRET_MARKER
+        "kind":"start","capability":"tuning_help","goal":SECRET_MARKER
     }}));
     let task_id = app.handle_ui_ipc_request(&start).data.unwrap()["task_id"]
         .as_str()
@@ -10259,11 +10306,7 @@ fn agent_proposal_app() -> (TunerApp, String, String) {
     };
     let task_id = app
         .agent_tasks
-        .start(
-            AgentCapability::Diagnostics,
-            "review cells".into(),
-            identity,
-        )
+        .start(AgentCapability::TuningHelp, "review cells".into(), identity)
         .unwrap();
     app.agent_tasks
         .approve_start(&task_id, AgentTaskLevel::Quick)
@@ -10311,7 +10354,7 @@ fn conversion_agent_proposal_app(
     let task_id = app
         .agent_tasks
         .start(
-            AgentCapability::Diagnostics,
+            AgentCapability::TuningHelp,
             "review conversion".into(),
             identity,
         )

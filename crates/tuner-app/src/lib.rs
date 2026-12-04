@@ -6087,17 +6087,12 @@ impl TunerApp {
                 .agent_tasks
                 .approve_start(&task_id, AgentTaskLevel::LongComplex)
                 .map_err(|error| error.message),
-            NookLinkChallengeAction::RawRead { task_id } => self
-                .workspace
-                .bin
-                .as_ref()
-                .map(|bin| sha256_hex(bin.bytes()))
-                .ok_or_else(|| "No BIN is loaded.".to_string())
-                .and_then(|hash| {
-                    self.agent_tasks
-                        .allow_raw_reads(&task_id, &hash)
-                        .map_err(|error| error.message)
-                }),
+            NookLinkChallengeAction::RawRead { task_id } => {
+                let current = self.current_agent_document_identity();
+                self.agent_tasks
+                    .allow_raw_reads(&task_id, &current)
+                    .map_err(|error| error.message)
+            }
             NookLinkChallengeAction::SaveAs {
                 task_id,
                 path,
@@ -10095,6 +10090,8 @@ impl TunerApp {
     }
 
     fn handle_ui_ipc_request(&mut self, request: &ui_ipc::UiIpcRequest) -> ui_ipc::UiIpcResponse {
+        self.agent_tasks
+            .revoke_stale_raw_reads(self.workspace.data_revision());
         let action = request.action.trim();
         if action.is_empty() {
             return ui_ipc::UiIpcResponse::error(
@@ -10206,26 +10203,13 @@ impl TunerApp {
                         "read_bin_bytes requires a running task ID.",
                     );
                 };
-                let (task_running, task_bin_sha256, raw_read_authorized) = match self
-                    .agent_tasks
-                    .poll(task_id)
-                {
-                    Ok(record) => (
-                        record.status == AgentTaskStatus::Running,
-                        record.document_identity.bin_sha256.clone(),
-                        record.raw_read_authorized,
-                    ),
+                let current = self.current_agent_document_identity();
+                let raw_read_authorized = match self.agent_tasks.raw_read_is_authorized(task_id, &current) {
+                    Ok(authorized) => authorized,
                     Err(error) => {
                         return ui_ipc::UiIpcResponse::error(Some(request), action, error.message);
                     }
                 };
-                if !task_running {
-                    return ui_ipc::UiIpcResponse::error(
-                        Some(request),
-                        action,
-                        "read_bin_bytes requires a running task.",
-                    );
-                }
                 let Some(bin) = self.workspace.bin.as_ref() else {
                     return ui_ipc::UiIpcResponse::error(
                         Some(request),
@@ -10233,14 +10217,6 @@ impl TunerApp {
                         "No BIN is loaded.",
                     );
                 };
-                let bin_sha256 = sha256_hex(bin.bytes());
-                if task_bin_sha256.as_deref() != Some(bin_sha256.as_str()) {
-                    return ui_ipc::UiIpcResponse::error(
-                        Some(request),
-                        action,
-                        "The active BIN identity differs from the task source; start a new task.",
-                    );
-                }
                 if !raw_read_authorized {
                     if let Err(error) = self.agent_tasks.request_raw_read_authorization(task_id) {
                         return ui_ipc::UiIpcResponse::error(Some(request), action, error.message);
@@ -10282,7 +10258,7 @@ impl TunerApp {
                     "BIN bytes.",
                     Some(json!({
                         "offset": offset, "length": length, "hex": hex,
-                        "bin_sha256": bin_sha256, "dirty": bin.is_dirty(),
+                        "bin_sha256": current.bin_sha256, "dirty": bin.is_dirty(),
                     })),
                 )
             }
@@ -24298,6 +24274,8 @@ impl eframe::App for TunerApp {
         self.show_command_palette(&context);
         self.show_debug_report(&context);
         self.show_settings(&context);
+        self.agent_tasks
+            .revoke_stale_raw_reads(self.workspace.data_revision());
         self.show_nooklink_setup(&context);
         self.show_project_notepad_window(&context);
         self.live_ecu.show(

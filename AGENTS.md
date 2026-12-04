@@ -671,3 +671,12 @@ fixture BIN. No commit, push, tag, or release upload was made.
   bounded frame per request before authentication. The protocol is unchanged.
 - Verification: 561 fixture-inclusive workspace tests, optimized app build,
   and 17 headless CLI/API smoke checks passed. No GUI was opened for this pass.
+
+## Issue #3 follow-up: NookLink task permissions (beta.8)
+
+- Only Tuning Help and Automation Editing may submit finite engineering-value
+  BIN edit proposals. Applying still requires the existing user approval.
+- Raw BIN approval is tied to the full document identity and workspace data
+  revision. A change revokes pending and granted approval for old tasks.
+- Verification: 563 workspace tests including fixtures, optimized app build,
+  formatting, and 17 headless smoke checks passed.

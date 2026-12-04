@@ -142,11 +142,16 @@ approval; the app does not launch an agent. The returned `task_id` is used for s
 Use Fail instead of Submit when the agent cannot complete a running task. Progress accepts an
 optional percentage from 0 to 100. Poll returns the current task record, including `status`;
 the user starts or cancels the task and accepts or rejects submitted findings in the NookLink
-window. A proposed cell edit is reviewed and applied only through the app's validated path.
+window. Only `tuning_help` and `automation_editing` can propose BIN cell edits,
+and their engineering values must be finite. A proposed cell edit is reviewed
+and applied only through the app's validated path.
 Quick tasks and ordinary state/table/map inspection are puzzle-free. User-marked Long/complex
 starts, direct raw byte-range reads, proposal Apply, and NookLink-requested BIN/XDF Save As
 require a fresh in-app arithmetic challenge. It is a consent checkpoint, not proof of human
 presence, and challenge prompts and answers never appear in IPC.
+Raw BIN read approval belongs to the captured BIN/XDF and workspace data
+revision. Changing either active document or editing its data revokes any
+pending or granted approval for that task. Start a new task for the new state.
 
 `xdf_authoring` is a dedicated capability. It accepts typed definition operations—not XML—for
 adding/replacing/deleting/reordering definitions, changing header/categories, and setting axes,
