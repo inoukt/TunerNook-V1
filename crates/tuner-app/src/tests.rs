@@ -11,6 +11,67 @@ fn native_window_title_displays_app_version() {
     assert_eq!(APP_NAME, "TunerNook");
 }
 
+fn rendered_main_app_frame(
+    app: &mut TunerApp,
+    context: &egui::Context,
+    frame: &mut eframe::Frame,
+    screen: egui::Rect,
+) -> egui::FullOutput {
+    let mut input = egui::RawInput::default();
+    input.screen_rect = Some(screen);
+    context.run_ui(input, |ui| eframe::App::ui(app, ui, frame))
+}
+
+fn viewport_title_commands(output: &egui::FullOutput) -> Vec<String> {
+    output
+        .viewport_output
+        .values()
+        .flat_map(|viewport| viewport.commands.iter())
+        .filter_map(|command| match command {
+            egui::ViewportCommand::Title(title) => Some(title.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn main_window_title_tracks_active_document_names_and_only_emits_changes() {
+    let (xdf, bin) = column_major_fixture();
+    let mut app = TunerApp::headless();
+    app.workspace.set_documents(
+        Some(bin.clone()),
+        Some(xdf.clone()),
+        Some(PathBuf::from("I:/Calibrations/engine.bin")),
+        Some(PathBuf::from("I:/Calibrations/engine.xdf")),
+    );
+    let context = egui::Context::default();
+    let mut frame = eframe::Frame::_new_kittest();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1_200.0, 900.0));
+    let mut first = rendered_main_app_frame(&mut app, &context, &mut frame, screen);
+    let first_title = viewport_title_commands(&first);
+    first.textures_delta.clear();
+
+    assert_eq!(
+        first_title,
+        vec![format!("{APP_TITLE} · BIN: engine.bin · XDF: engine.xdf")]
+    );
+
+    let mut unchanged = rendered_main_app_frame(&mut app, &context, &mut frame, screen);
+    let unchanged_title = viewport_title_commands(&unchanged);
+    unchanged.textures_delta.clear();
+    assert!(unchanged_title.is_empty());
+
+    app.workspace.bin_path = Some(PathBuf::from("I:/Other/road-car.bin"));
+    app.workspace.xdf_path = None;
+    let mut changed = rendered_main_app_frame(&mut app, &context, &mut frame, screen);
+    let changed_title = viewport_title_commands(&changed);
+    changed.textures_delta.clear();
+    assert_eq!(
+        changed_title,
+        vec![format!("{APP_TITLE} · BIN: road-car.bin · XDF: none")]
+    );
+}
+
 impl TunerApp {
     fn open_compare_with_test_documents(&mut self) {
         let (xdf, bin) = column_major_fixture();
@@ -50,6 +111,42 @@ fn rendered_text_rect(output: &egui::FullOutput, exact: &str) -> Option<egui::Re
         .shapes
         .iter()
         .find_map(|clipped| in_shape(&clipped.shape, exact))
+}
+
+fn rendered_text_contains(output: &egui::FullOutput, text: &str) -> bool {
+    fn in_shape(shape: &egui::Shape, text: &str) -> bool {
+        match shape {
+            egui::Shape::Text(shape) => shape.galley.job.text.contains(text),
+            egui::Shape::Vec(shapes) => shapes.iter().any(|shape| in_shape(shape, text)),
+            _ => false,
+        }
+    }
+    output
+        .shapes
+        .iter()
+        .any(|clipped| in_shape(&clipped.shape, text))
+}
+
+fn rendered_text_has_color(output: &egui::FullOutput, text: &str, color: egui::Color32) -> bool {
+    fn in_shape(shape: &egui::Shape, text: &str, color: egui::Color32) -> bool {
+        match shape {
+            egui::Shape::Text(shape) => {
+                shape.galley.job.text.contains(text)
+                    && shape
+                        .galley
+                        .job
+                        .sections
+                        .iter()
+                        .any(|section| section.format.color == color)
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().any(|shape| in_shape(shape, text, color)),
+            _ => false,
+        }
+    }
+    output
+        .shapes
+        .iter()
+        .any(|clipped| in_shape(&clipped.shape, text, color))
 }
 
 fn rendered_fill_count(output: &egui::FullOutput, fill: egui::Color32) -> usize {
@@ -2640,6 +2737,122 @@ fn table_action_controls_wrap_below_the_edit_row_in_a_narrow_window() {
 
     assert!(action_row.min.y > edit_row.min.y);
     assert!(history_action.max.x < window_rect.right());
+}
+
+fn rendered_table_grid_header_y(mode: CompareValueMode, width: f32) -> f32 {
+    let mut app = app_with_matching_compare_documents();
+    assert!(app.open_table("table:uid:map"));
+    app.compare.mode = mode;
+    app.compare.selected_semantic_id = Some("table:uid:map".to_string());
+    let key = app.open_tables[0].key.clone();
+    let memory = &mut app.open_tables[0].memory;
+    memory.x = 10;
+    memory.y = 20;
+    memory.width = width as u32;
+    memory.height = 700;
+    memory.position_saved = true;
+    memory.fit_to_content = Some(false);
+    app.open_tables[0].geometry_request = true;
+
+    let context = egui::Context::default();
+    let canvas = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width + 20.0, 900.0));
+    let mut output = egui::FullOutput::default();
+    for frame in 0..3 {
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(canvas);
+        input.time = Some(frame as f64 * 0.1);
+        output = context.run_ui(input, |ctx| app.show_table_window(ctx, canvas, &key));
+        if frame < 2 {
+            output.textures_delta.clear();
+        }
+    }
+    let header = rendered_text_rect(&output, "C0");
+    output.textures_delta.clear();
+    header.expect("the first column header should render").min.y
+}
+
+#[test]
+fn table_grid_stays_at_the_same_y_across_modes_and_narrow_widths() {
+    for width in [520.0, 1_100.0] {
+        let destination_y = rendered_table_grid_header_y(CompareValueMode::Destination, width);
+        for mode in [
+            CompareValueMode::Source,
+            CompareValueMode::AbsoluteDelta,
+            CompareValueMode::PercentDelta,
+        ] {
+            let mode_y = rendered_table_grid_header_y(mode, width);
+            assert!(
+                (mode_y - destination_y).abs() < 0.5,
+                "grid header moved from y={destination_y} to y={mode_y} in {mode:?} at width {width}"
+            );
+        }
+    }
+}
+
+#[test]
+fn table_minimize_button_uses_dock_and_preserves_saved_geometry() {
+    let (xdf, bin) = column_major_fixture();
+    let semantic_id = xdf.parameters[0].semantic_id.clone();
+    let mut app = TunerApp::headless();
+    app.workspace
+        .set_documents(Some(bin), Some(xdf), None, None);
+    assert!(app.open_table(&semantic_id));
+    let key = app.open_tables[0].key.clone();
+    let memory = &mut app.open_tables[0].memory;
+    memory.x = 60;
+    memory.y = 70;
+    memory.width = 720;
+    memory.height = 520;
+    memory.position_saved = true;
+    memory.fit_to_content = Some(false);
+    app.open_tables[0].geometry_request = true;
+
+    let context = egui::Context::default();
+    let canvas = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1_200.0, 900.0));
+    let mut output = egui::FullOutput::default();
+    for frame in 0..3 {
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(canvas);
+        input.time = Some(frame as f64 * 0.1);
+        output = context.run_ui(input, |ctx| app.show_table_window(ctx, canvas, &key));
+        if frame < 2 {
+            output.textures_delta.clear();
+        }
+    }
+    let minimize_button = rendered_text_rect(&output, "Min");
+    output.textures_delta.clear();
+    let minimize = minimize_button
+        .expect("the table window should expose its Min button")
+        .center();
+    let before = app.open_tables[0].memory.clone();
+
+    for pressed in [true, false] {
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(canvas);
+        input.events = vec![
+            egui::Event::PointerMoved(minimize),
+            egui::Event::PointerButton {
+                pos: minimize,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let output = context.run_ui(input, |ctx| app.show_table_window(ctx, canvas, &key));
+        output.drop_without_applying_deltas();
+    }
+
+    let dock_id = WindowId::Table(key.clone());
+    assert!(app.project_preferences.dock_state.is_minimized(&dock_id));
+    assert_eq!(app.open_tables.len(), 1);
+    assert!(app.dock_entries().iter().any(|entry| entry.id == dock_id));
+    app.restore_window(&dock_id).unwrap();
+    assert!(!app.project_preferences.dock_state.is_minimized(&dock_id));
+    let restored = &app.open_tables[0].memory;
+    assert_eq!(
+        (restored.x, restored.y, restored.width, restored.height),
+        (before.x, before.y, before.width, before.height)
+    );
 }
 
 #[test]
@@ -8180,6 +8393,9 @@ fn surface_color_range_streams_finite_values() {
 #[test]
 fn table_compare_mode_requests_the_selected_snapshot() {
     let mut app = app_with_matching_compare_documents();
+    app.open_table("table:uid:map");
+    app.workspace.select_cell_range(0, 1, 1, 2).unwrap();
+    let selected = app.workspace.selected_cell_range();
 
     app.set_table_compare_mode("table:uid:map", CompareValueMode::Source)
         .unwrap();
@@ -8193,8 +8409,251 @@ fn table_compare_mode_requests_the_selected_snapshot() {
         app.operations.active().map(|operation| operation.kind),
         Some(OperationKind::BuildingCompareMap)
     );
+    assert_eq!(app.workspace.selected_cell_range(), selected);
     app.operations
         .cancel(app.operations.active().unwrap().id, "test transition");
+    app.set_table_compare_mode("table:uid:map", CompareValueMode::Destination)
+        .unwrap();
+    assert_eq!(app.workspace.selected_cell_range(), selected);
+}
+
+#[test]
+fn compare_table_copy_reads_selected_values_from_source_bin() {
+    let mut app = app_with_matching_compare_documents();
+    app.open_table("table:uid:map");
+    app.workspace.select_cell(0, 1).unwrap();
+    app.compare.source_bin = Some(BinDocument::from_bytes(vec![101, 102, 103, 104, 105, 106]));
+    app.compare.mode = CompareValueMode::Source;
+    app.compare.selected_semantic_id = Some("table:uid:map".to_string());
+    let destination_before = app.workspace.bin.as_ref().unwrap().bytes().to_vec();
+    let source_before = app.compare.source_bin.as_ref().unwrap().bytes().to_vec();
+    let source_parameter = app
+        .workspace
+        .xdf
+        .as_ref()
+        .unwrap()
+        .parameter("table:uid:map")
+        .unwrap();
+    let expected = format_f64_with_precision(
+        source_parameter
+            .read_engineering_cell(app.compare.source_bin.as_ref().unwrap(), 0, 1)
+            .unwrap(),
+        2,
+    );
+
+    app.copy_cells(TableDisplay::Engineering, None).unwrap();
+
+    assert_eq!(
+        app.pending_clipboard_text.as_deref(),
+        Some(expected.as_str())
+    );
+    assert_eq!(
+        app.workspace.bin.as_ref().unwrap().bytes(),
+        destination_before
+    );
+    assert_eq!(
+        app.compare.source_bin.as_ref().unwrap().bytes(),
+        source_before
+    );
+}
+
+#[test]
+fn compare_table_copy_is_blocked_when_exact_xdfs_differ() {
+    let mut app = app_with_compare_documents_and_different_xdfs();
+    app.open_table("table:uid:map");
+    app.workspace.select_cell(0, 0).unwrap();
+    app.compare.mode = CompareValueMode::Source;
+    app.compare.selected_semantic_id = Some("table:uid:map".to_string());
+
+    let error = app.copy_cells(TableDisplay::Engineering, None).unwrap_err();
+
+    assert!(error.message.contains("same exact XDF"));
+    assert!(app.pending_clipboard_text.is_none());
+}
+
+#[test]
+fn compare_table_copy_all_uses_source_values_without_changing_selection() {
+    let mut app = app_with_matching_compare_documents();
+    app.open_table("table:uid:map");
+    app.workspace.select_cell_range(1, 0, 1, 1).unwrap();
+    let selected = app.workspace.selected_cell_range();
+    app.compare.source_bin = Some(BinDocument::from_bytes(vec![101, 102, 103, 104, 105, 106]));
+    app.compare.mode = CompareValueMode::Source;
+    app.compare.selected_semantic_id = Some("table:uid:map".to_string());
+    let source = app.compare.source_bin.as_ref().unwrap();
+    let parameter = app
+        .workspace
+        .xdf
+        .as_ref()
+        .unwrap()
+        .parameter("table:uid:map")
+        .unwrap();
+    let expected = (0..2)
+        .map(|row| {
+            (0..3)
+                .map(|column| {
+                    format_f64_with_precision(
+                        parameter
+                            .read_engineering_cell(source, row, column)
+                            .unwrap(),
+                        2,
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\t")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    app.copy_all_compare_cells(TableDisplay::Engineering, None)
+        .unwrap();
+
+    assert_eq!(
+        app.pending_clipboard_text.as_deref(),
+        Some(expected.as_str())
+    );
+    assert_eq!(app.workspace.selected_cell_range(), selected);
+    assert!(app.workspace.status.text.contains("from Compare BIN"));
+}
+
+#[test]
+fn compare_table_rejects_paste_until_destination_mode() {
+    let mut app = app_with_matching_compare_documents();
+    app.open_table("table:uid:map");
+    app.workspace.select_cell(0, 0).unwrap();
+    app.compare.mode = CompareValueMode::Source;
+    app.compare.selected_semantic_id = Some("table:uid:map".to_string());
+
+    let error = app.request_grid_paste().unwrap_err();
+    assert!(error.message.contains("Switch to Destination"));
+    assert!(app.pending_grid_paste_table.is_none());
+    for command in ["edit.paste-cells", "edit.fill-cells"] {
+        let error = app.dispatch_command(command).unwrap_err();
+        assert!(error.message.contains("Switch to Destination"));
+        assert!(app.pending_grid_paste_table.is_none());
+    }
+    let capabilities = app.ui_ipc_capabilities();
+    let commands = capabilities["commands"].as_array().unwrap();
+    let paste = commands
+        .iter()
+        .find(|command| command["id"] == "edit.paste-cells")
+        .unwrap();
+    assert_eq!(paste["enabled"], false);
+    assert!(paste["reason"]
+        .as_str()
+        .unwrap()
+        .contains("Switch to Destination"));
+
+    app.compare.mode = CompareValueMode::Destination;
+    app.request_grid_paste().unwrap();
+    assert_eq!(app.pending_grid_paste_table, app.active_table_key);
+}
+
+#[test]
+fn queued_clipboard_paste_is_discarded_in_compare_view() {
+    let mut app = app_with_matching_compare_documents();
+    app.open_table("table:uid:map");
+    app.workspace.select_cell(0, 0).unwrap();
+    app.compare.mode = CompareValueMode::Source;
+    app.compare.selected_semantic_id = Some("table:uid:map".to_string());
+    let key = app.active_table_key.clone().unwrap();
+    app.pending_grid_paste_table = Some(key.clone());
+    let before = app.workspace.bin.as_ref().unwrap().bytes().to_vec();
+    let context = egui::Context::default();
+    let canvas = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1_200.0, 900.0));
+    let mut input = egui::RawInput::default();
+    input.screen_rect = Some(canvas);
+    input.events = vec![egui::Event::Paste("u99".to_string())];
+
+    let output = context.run_ui(input, |ctx| app.show_table_window(ctx, canvas, &key));
+    output.drop_without_applying_deltas();
+
+    assert_eq!(app.workspace.bin.as_ref().unwrap().bytes(), before);
+    assert!(app.pending_grid_paste_table.is_none());
+}
+
+#[test]
+fn compare_bin_cells_paste_into_destination_after_switching_back() {
+    let mut app = app_with_matching_compare_documents();
+    app.open_table("table:uid:map");
+    app.workspace.select_cell(0, 1).unwrap();
+    app.compare.source_bin = Some(BinDocument::from_bytes(vec![101, 102, 103, 104, 105, 106]));
+    app.compare.mode = CompareValueMode::Source;
+    app.compare.selected_semantic_id = Some("table:uid:map".to_string());
+    let source_before = app.compare.source_bin.as_ref().unwrap().bytes().to_vec();
+    let copied_value = app
+        .workspace
+        .xdf
+        .as_ref()
+        .unwrap()
+        .parameter("table:uid:map")
+        .unwrap()
+        .read_engineering_cell(app.compare.source_bin.as_ref().unwrap(), 0, 1)
+        .unwrap();
+    app.copy_cells(TableDisplay::Engineering, None).unwrap();
+    let clipboard = app.pending_clipboard_text.take().unwrap();
+    let key = app.active_table_key.clone().unwrap();
+    app.set_table_compare_mode("table:uid:map", CompareValueMode::Destination)
+        .unwrap();
+    app.request_grid_paste().unwrap();
+    let context = egui::Context::default();
+    let canvas = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1_200.0, 900.0));
+    let mut input = egui::RawInput::default();
+    input.screen_rect = Some(canvas);
+    input.events = vec![egui::Event::Paste(clipboard)];
+
+    let output = context.run_ui(input, |ctx| app.show_table_window(ctx, canvas, &key));
+    output.drop_without_applying_deltas();
+
+    let destination_value = app
+        .workspace
+        .cell_view_for("table:uid:map", 0, 1)
+        .unwrap()
+        .engineering
+        .unwrap();
+    assert_eq!(destination_value, copied_value);
+    assert_eq!(app.workspace.bin.as_ref().unwrap().undo_depth(), 1);
+    assert_eq!(
+        app.compare.source_bin.as_ref().unwrap().bytes(),
+        source_before
+    );
+}
+
+#[test]
+fn compare_bin_table_shows_source_cues_and_copy_actions() {
+    let mut app = app_with_matching_compare_documents();
+    app.open_table("table:uid:map");
+    app.compare.mode = CompareValueMode::Source;
+    app.compare.selected_semantic_id = Some("table:uid:map".to_string());
+    let key = app.open_tables[0].key.clone();
+    let context = egui::Context::default();
+    let canvas = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1_200.0, 900.0));
+    let mut input = egui::RawInput::default();
+    input.screen_rect = Some(canvas);
+    let mut output = context.run_ui(input, |ctx| app.show_table_window(ctx, canvas, &key));
+    output.textures_delta.clear();
+    for frame in 0..2 {
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(canvas);
+        input.time = Some(frame as f64 * 0.1);
+        output = context.run_ui(input, |ctx| app.show_table_window(ctx, canvas, &key));
+        if frame == 0 {
+            output.textures_delta.clear();
+        }
+    }
+
+    assert!(rendered_text_contains(&output, "(Compare BIN)"));
+    assert!(rendered_text_rect(&output, "Compare BIN").is_some());
+    assert!(rendered_text_rect(&output, "C").is_some());
+    assert!(rendered_text_rect(&output, "P").is_some());
+    assert!(rendered_text_rect(&output, "Ca").is_some());
+    assert!(rendered_text_rect(&output, "Pa").is_some());
+    assert!(rendered_text_has_color(
+        &output,
+        "(Compare BIN)",
+        egui::Color32::from_rgb(232, 169, 70)
+    ));
+    output.textures_delta.clear();
 }
 
 #[test]
@@ -9643,6 +10102,143 @@ fn command_availability_explains_missing_documents() {
         .unwrap();
     assert!(!apply.enabled);
     assert!(apply.reason.contains("BIN"));
+}
+
+#[test]
+fn live_ecu_opens_from_the_command_registry_without_changing_documents() {
+    let (xdf, bin) = column_major_fixture();
+    let mut app = TunerApp::headless();
+    app.workspace
+        .set_documents(Some(bin), Some(xdf.clone()), None, None);
+    let revision = app.workspace.data_revision();
+    app.dispatch_command("tools.live-ecu").unwrap();
+    assert!(app.live_ecu.open);
+    let ctx = egui::Context::default();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
+    let mut frame = eframe::Frame::_new_kittest();
+    rendered_main_app_frame(&mut app, &ctx, &mut frame, screen).drop_without_applying_deltas();
+    assert_eq!(
+        app.workspace.bin.as_ref().unwrap().bytes(),
+        [10, 20, 30, 40, 50, 60]
+    );
+    assert_eq!(app.workspace.xdf.as_ref(), Some(&xdf));
+    assert_eq!(app.workspace.data_revision(), revision);
+}
+
+#[test]
+fn live_ecu_profile_matches_full_identity_and_xdf_layout() {
+    let (xdf, bin) = column_major_fixture();
+    let mut profile = json!({
+        "version": 1, "ecu": "Synthetic ECU", "bin_sha256": sha256_hex(bin.bytes()),
+        "xdf_sha256": xdf.exact_sha256,
+        "entries": [{"id": "table:uid:map", "rows": 2, "columns": 3,
+            "encoding": "u8", "byte_order": "little", "column_major": true,
+            "offset": 100, "length": 6}]
+    });
+    let check = |profile: &serde_json::Value| {
+        live_ecu::validate_profile(profile.to_string().as_bytes(), &bin, &xdf)
+    };
+    assert!(check(&profile).is_ok());
+    let entry = profile["entries"][0].clone();
+    for (field, value) in [
+        ("offset", json!(u32::MAX)),
+        ("rows", json!(3)),
+        ("length", json!(5)),
+        ("encoding", json!("f32")),
+        ("byte_order", json!("big")),
+    ] {
+        profile["entries"][0][field] = value;
+        assert!(check(&profile).unwrap_err().contains(field));
+        profile["entries"][0] = entry.clone();
+    }
+    profile["entries"] = json!([entry.clone(), entry]);
+    assert!(check(&profile).unwrap_err().contains("duplicate"));
+    profile["version"] = json!(2);
+    assert!(check(&profile).unwrap_err().contains("version"));
+    profile["version"] = json!(1);
+    profile["bin_sha256"] = json!("abcd");
+    assert!(check(&profile).unwrap_err().contains("bin_sha256"));
+}
+
+#[test]
+fn live_ecu_profile_rejects_masked_xdf_parameters() {
+    let xdf = XdfDocument::parse(TYPE_AWARE_XDF).unwrap();
+    let bin = BinDocument::from_bytes(vec![0; 4]);
+    for id in ["flag:uid:enabled", "bitfield:uid:mode"] {
+        assert!(xdf.parameter(id).is_some());
+        let profile = json!({
+            "version": 1, "ecu": "Synthetic ECU", "bin_sha256": sha256_hex(bin.bytes()),
+            "xdf_sha256": xdf.exact_sha256,
+            "entries": [{"id": id, "rows": 1, "columns": 1, "encoding": "u8",
+                         "byte_order": "little", "column_major": false,
+                         "offset": 100, "length": 1}]
+        });
+        let error = live_ecu::validate_profile(profile.to_string().as_bytes(), &bin, &xdf)
+            .expect_err("a whole-byte entry cannot represent a masked XDF parameter");
+        assert!(error.contains("parameter kind"));
+    }
+}
+
+#[test]
+fn live_ecu_profile_rejects_overlapping_ranges_for_distinct_maps() {
+    let xml = std::str::from_utf8(COLUMN_MAJOR_XDF).unwrap();
+    let table = xml
+        .strip_prefix("<XDFFORMAT>")
+        .unwrap()
+        .strip_suffix("</XDFFORMAT>")
+        .unwrap();
+    let second_table = table
+        .replace("uniqueid=\"map\"", "uniqueid=\"second\"")
+        .replace("mmedaddress=\"0x00\"", "mmedaddress=\"0x06\"");
+    let xdf =
+        XdfDocument::parse(format!("<XDFFORMAT>{table}{second_table}</XDFFORMAT>").as_bytes())
+            .unwrap();
+    let bin = BinDocument::from_bytes(vec![0; 12]);
+    let mut profile = json!({
+        "version": 1, "ecu": "Synthetic ECU", "bin_sha256": sha256_hex(bin.bytes()),
+        "xdf_sha256": xdf.exact_sha256,
+        "entries": [
+            {"id": "table:uid:map", "rows": 2, "columns": 3, "encoding": "u8",
+             "byte_order": "little", "column_major": true, "offset": 100, "length": 6},
+            {"id": "table:uid:second", "rows": 2, "columns": 3, "encoding": "u8",
+             "byte_order": "little", "column_major": true, "offset": 105, "length": 6}
+        ]
+    });
+    let check = |profile: &serde_json::Value| {
+        live_ecu::validate_profile(profile.to_string().as_bytes(), &bin, &xdf)
+    };
+    assert!(check(&profile).unwrap_err().contains("overlaps"));
+    profile["entries"][1]["offset"] = json!(106);
+    assert!(check(&profile).is_ok());
+    profile["xdf_sha256"] = json!("0".repeat(64));
+    assert!(check(&profile).unwrap_err().contains("xdf_sha256"));
+}
+
+#[test]
+fn live_ecu_replay_rejects_old_samples_and_expires_displayed_values() {
+    use live_ecu::{Reading, Replay, Sample};
+    let mut replay = Replay::default();
+    assert_eq!(replay.reading(0), Reading::Disconnected);
+    replay.start();
+    assert_eq!(replay.reading(0), Reading::Unavailable);
+    let sample = Sample {
+        at_ms: 100,
+        battery_v: 12.5,
+        map: 1,
+        shadow: true,
+        launch: false,
+    };
+    assert!(replay.accept(sample));
+    assert!(!replay.accept(Sample {
+        at_ms: 90,
+        ..sample
+    }));
+    assert_eq!(replay.reading(200), Reading::Fresh(sample));
+    assert_eq!(replay.reading(2500), Reading::Stale);
+    replay.fault();
+    assert_eq!(replay.reading(2500), Reading::Fault);
+    replay.stop();
+    assert_eq!(replay.reading(2500), Reading::Disconnected);
 }
 
 fn column_major_fixture() -> (XdfDocument, BinDocument) {

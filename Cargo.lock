@@ -2045,7 +2045,7 @@ dependencies = [
 
 [[package]]
 name = "tuner-app"
-version = "0.1.6-beta.1"
+version = "0.1.6-beta.4"
 dependencies = [
  "arboard",
  "eframe",

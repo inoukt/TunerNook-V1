@@ -270,6 +270,13 @@ into the product remains a developer/user decision. Optional runtime add-ons
 are a possible later direction, not part of the initial workflow. See the
 [NookLink workflow design](docs/superpowers/specs/2026-09-23-nooklink-agent-workflow-design.md).
 
+## ECU integration
+
+Tools → Live ECU can validate a profile against the open BIN and XDF and replay
+synthetic telemetry. The Ford Flex MEDG9.8.1 roadmap includes bench telemetry
+and calibration writes confirmed by ECU readback.
+See the [live ECU integration plan](docs/superpowers/plans/2026-12-04-live-ecu-integration.md).
+
 ## Local agent protocol
 
 The working name for this agent-facing channel is **NookLink**. Its compatible wire protocol remains `tuner-api/v1`.

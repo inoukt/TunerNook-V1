@@ -585,3 +585,60 @@ Plan/spec: `docs/superpowers/plans/2026-09-27-first-beta-release.md` and
 - Public prerelease: `https://github.com/inoukt/TunerNook-V1/releases/tag/v0.1.6-beta.1`.
 - Release smoke passed 21/21. The sole executable asset matches the locally
   built, smoke-tested release binary by SHA-256; no BIN/XDF files are included.
+
+## Current status: table Compare-BIN quick view — COMPLETE (2026-10-02, local)
+
+Plan/spec: `docs/superpowers/plans/2026-10-02-table-compare-copy.md` and
+`docs/superpowers/specs/2026-10-02-table-compare-copy.md`; execution ledger:
+`.superpowers/sdd/2026-10-02-table-compare-copy/progress.md`.
+
+- The existing table view selector now clearly switches among Destination,
+  Compare BIN, Δ, and %Δ. Compare BIN mode marks the same table window with an
+  amber `(Compare BIN)` title and cell outlines while preserving cell/range
+  selection.
+- C/Ca copy selected/all cells from the read-only Compare BIN. Source copying
+  requires exact XDF SHA-256 equality; when the compare BIN uses the destination
+  XDF implicitly, that definition is used for both. P/Pa and table edit/paste
+  commands are blocked in comparison views; pending paste events are discarded.
+  Returning to Destination uses the existing clipboard, transaction, and undo
+  paths. Command palette, shortcuts, debug state, and read-only NookLink command
+  availability share the same restriction.
+- Local development version is `0.1.6-beta.2`; the public `v0.1.6-beta.1`
+  release remains unchanged. This update has not been tagged or published.
+
+Verification (2026-10-02): fmt clean; app 458/458 by default; workspace
+546/546 including all local fixture tests; optimized release build succeeds;
+Git Bash `scripts/smoke-test.sh --app` passes 21/21 with graceful GUI close and
+unchanged fixture BIN. No commit, push, or release upload was made.
+
+## Current status: stable table toolbar, minimize, and active-file title — COMPLETE (2026-10-02, local)
+
+Plan/spec: `docs/superpowers/plans/2026-10-02-table-window-title-stability.md`
+and `docs/superpowers/specs/2026-10-02-table-window-title-stability.md`;
+execution ledger: `.superpowers/sdd/2026-10-02-table-window-title-stability/progress.md`.
+
+- Table windows reserve fixed-height editor/status and quick-action rows for
+  Destination, Compare BIN, Δ, and %Δ. Their cell-grid start remains aligned
+  when changing modes; narrow widths do not make those control rows wrap taller.
+- A table-window Min button reuses the bottom dock's minimize/restore state and
+  preserves the open table and saved geometry.
+- The native title shows `TunerNook v0.1.6-beta.3 · BIN: <name|none> · XDF:
+  <name|none>` using the active destination documents. It sends a title update
+  only when the displayed names change. The public `v0.1.6-beta.1` release and
+  prior local beta.2 remain untouched; beta.3 has not been published.
+
+Verification (2026-10-02): fmt and diff checks clean; app tests 461 passed with
+4 local-fixture tests ignored by default; workspace tests 549 passed including
+all available fixture tests; optimized release check/build succeed; Git Bash
+`scripts/smoke-test.sh --app` passes 21/21 with graceful GUI close and unchanged
+fixture BIN. No commit, push, tag, or release upload was made.
+
+## Current status: Live ECU offline milestone (2026-12-04, local beta.4)
+
+- Tools → Live ECU and the `tools.live-ecu` command open profile validation
+  and synthetic telemetry replay. Version-1 profiles require full BIN/XDF
+  hashes, packed table/scalar layouts, and distinct, non-overlapping ranges.
+- Plan: `docs/superpowers/plans/2026-12-04-live-ecu-integration.md`.
+  OpenPort 2.0 bench transport and verified calibration writes are planned.
+- Verification: 5 focused tests, 554 workspace tests including fixtures,
+  formatting clean, optimized build, and GUI smoke 21/21.
