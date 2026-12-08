@@ -206,6 +206,44 @@ BIN. The first unauthorized request asks the user for the challenge; retry after
 {"protocol":"tuner-ui/v1","token":"…","request_id":"t7","action":"save_as","task_id":"<running-task-id>","path":"C:/tuning/candidate.bin"}
 ```
 
+### Live ECU telemetry
+
+Open **Tools → Live ECU** and connect the adapter in the desktop app. Authenticate to
+the local `tuner-ui/v1` endpoint with its bearer token. Start a Diagnostics,
+Tuning Help, or Automation Editing task and have the desktop operator start it.
+The first valid telemetry request creates an **Authorize live telemetry…** prompt
+for that task in NookLink. Retry after the operator completes the desktop
+challenge.
+
+```json
+{"protocol":"tuner-ui/v1","token":"…","request_id":"live-1","action":"live_telemetry","task_id":"<running-task-id>","live_trace":{"window_ms":2500,"sample_limit":64}}
+```
+
+The response contains a `snapshot` and a `recent` array in oldest-first order.
+Set `sample_limit` to zero to request the snapshot alone. The recent trace accepts
+`window_ms` from 1 to 5,000 and `sample_limit` from 0 to 128. The snapshot includes the
+ECU strategy, observed telemetry layout, firmware verification status, profile and
+XDF identities when available, slot, shadow status, measured rates, and poll
+statistics. The latest sample is the same sample used by the panel. Cite its
+`snapshot.session_id` and `sequence` together. The `frame_counter` is the ECU’s raw
+counter when the backend has one and may roll over. `received_ms`, `observed_ms`
+and `as_of_ms` use the app’s monotonic clock. They are meaningful within the app
+run.
+
+Each channel contains its value, unit, observation time, source, and quality
+(`fresh`, `held`, `stale`, or `unavailable`). Historical samples retain the quality
+at publication. The snapshot ages its latest observations at request time.
+A slower OBD MAP observation retains its own timestamp across newer ECU frames.
+Manifold pressure, throttle-inlet pressure, and barometric pressure have
+separate channels. Unvalidated torque has an unavailable value. An observed
+strategy or TEL1 layout does not establish the exact firmware identity.
+
+Authorization is revoked when the task stops running or the live session ends
+or is replaced, including a detected slot or bound XDF change. The next session
+requires new desktop authorization. The action accepts only the authenticated
+envelope, task ID, and trace bounds. It has no file, raw memory, recording
+control, or ECU write operations.
+
 Project settings retain the latest 50 bounded decision summaries per BIN identity, including
 the captured workspace data revision as provenance. They do not retain the task goal, full
 report, conversation, endpoint token, credentials, or challenge. Historical revisions do not

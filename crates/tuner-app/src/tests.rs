@@ -4381,6 +4381,7 @@ fn ui_ipc_dispatches_through_the_existing_command_registry() {
         action: "dispatch".to_string(),
         agent_task: None,
         task_id: None,
+        live_trace: None,
         command: Some("view.debug-report".to_string()),
         path: None,
         semantic_id: None,
@@ -10189,6 +10190,7 @@ fn live_ecu_profile_matches_full_identity_and_xdf_layout() {
     let entry = profile["entries"][0].clone();
     for (field, value) in [
         ("offset", json!(u32::MAX)),
+        ("offset", json!(0x0080_bdfd_u32)),
         ("rows", json!(3)),
         ("length", json!(5)),
         ("encoding", json!("f32")),

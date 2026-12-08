@@ -2056,6 +2056,7 @@ dependencies = [
  "serde_json",
  "tuner-cal",
  "tuner-core",
+ "tuner-j2534-helper",
  "tuner-transfer",
  "tuner-xdf",
  "windows-sys 0.61.2",
@@ -2077,6 +2078,15 @@ dependencies = [
 [[package]]
 name = "tuner-core"
 version = "0.1.0"
+
+[[package]]
+name = "tuner-j2534-helper"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "tuner-transfer"

@@ -5234,6 +5234,10 @@ enum NookLinkChallengeAction {
     RawRead {
         task_id: String,
     },
+    LiveTelemetry {
+        task_id: String,
+        session_id: String,
+    },
     SaveAs {
         task_id: String,
         path: PathBuf,
@@ -5756,6 +5760,13 @@ impl TunerApp {
         });
     }
 
+    fn challenge_nooklink_live_telemetry(&mut self, task_id: &str, session_id: &str) {
+        self.new_nooklink_challenge(NookLinkChallengeAction::LiveTelemetry {
+            task_id: task_id.to_string(),
+            session_id: session_id.to_string(),
+        });
+    }
+
     fn challenge_nooklink_raw_read(&mut self, task_id: &str) {
         self.new_nooklink_challenge(NookLinkChallengeAction::RawRead {
             task_id: task_id.into(),
@@ -6092,6 +6103,21 @@ impl TunerApp {
                 self.agent_tasks
                     .allow_raw_reads(&task_id, &current)
                     .map_err(|error| error.message)
+            }
+            NookLinkChallengeAction::LiveTelemetry {
+                task_id,
+                session_id,
+            } => {
+                self.live_ecu.sync_xdf(self.workspace.xdf.as_ref());
+                let current = self.live_ecu.active_session_id();
+                self.agent_tasks.revoke_live_telemetry(current.as_deref());
+                if current.as_deref() == Some(session_id.as_str()) {
+                    self.agent_tasks
+                        .allow_live_telemetry(&task_id, &session_id)
+                        .map_err(|error| error.message)
+                } else {
+                    Err("The live ECU session changed. Request live telemetry again.".into())
+                }
             }
             NookLinkChallengeAction::SaveAs {
                 task_id,
@@ -10188,6 +10214,39 @@ impl TunerApp {
                     }
                 }
             }
+            "live_telemetry" => {
+                let error = |message: &str| ui_ipc::UiIpcResponse::error(Some(request), action, message);
+                if request.path.is_some() || request.byte_offset.is_some()
+                    || request.byte_length.is_some() || request.hex.is_some()
+                {
+                    return error("Live telemetry accepts only a task ID and trace bounds.");
+                }
+                let (Some(task_id), Some(trace)) = (request.task_id.as_deref(), request.live_trace.as_ref()) else {
+                    return error("Live telemetry requires a task ID and trace bounds.");
+                };
+                if !(1..=live_ecu::LIVE_AGENT_WINDOW_MS).contains(&trace.window_ms)
+                    || trace.sample_limit > live_ecu::LIVE_AGENT_SAMPLE_LIMIT
+                {
+                    return error("Live telemetry requires window_ms from 1 to 5000 and sample_limit from 0 to 128.");
+                }
+                self.live_ecu.sync_xdf(self.workspace.xdf.as_ref());
+                let session_id = self.live_ecu.active_session_id();
+                self.agent_tasks.revoke_live_telemetry(session_id.as_deref());
+                let Some(session_id) = session_id else {
+                    return error("No live ECU session is streaming.");
+                };
+                match self.agent_tasks.request_live_telemetry(task_id, &session_id) {
+                    Ok(true) => {}
+                    Ok(false) => return error("Live telemetry requires desktop authorization for this task and session."),
+                    Err(reason) => return error(&reason.message),
+                }
+                match self.live_ecu.live_view(trace.window_ms, trace.sample_limit) {
+                    Some(view) if view.snapshot.session_id == session_id => {
+                        ui_ipc::UiIpcResponse::ok(request, "Live ECU telemetry.", Some(json!(view)))
+                    }
+                    _ => error("The live ECU session changed. Request live telemetry again."),
+                }
+            }
             "read_bin_bytes" => {
                 if request.path.is_some() {
                     return ui_ipc::UiIpcResponse::error(
@@ -11770,7 +11829,7 @@ impl TunerApp {
             "authentication": "token in the local endpoint manifest",
             "endpoint": self.ui_ipc.as_ref().map(ui_ipc::UiIpcServer::public_summary),
             "actions": [
-                "ping", "capabilities", "state", "debug_report", "dispatch", "agent_task", "read_bin_bytes",
+                "ping", "capabilities", "state", "debug_report", "dispatch", "agent_task", "read_bin_bytes", "live_telemetry",
                 "open_bin", "open_xdf", "save_as", "open_table", "select_cells",
                 "open_parameter", "focus_parameter", "set_parameter_value",
                 "set_parameter_raw", "focus_table", "close_table", "set_filter", "set_search_query",
@@ -23208,6 +23267,11 @@ impl TunerApp {
                                     if long_start.clicked() { self.challenge_nooklink_long_task(&record.task_id); }
                                 });
                             }
+                            if let Some(session_id) = self.agent_tasks.pending_live_session(&record.task_id).map(str::to_owned) {
+                                if ui.button("Authorize live telemetry…").clicked() {
+                                    self.challenge_nooklink_live_telemetry(&record.task_id, &session_id);
+                                }
+                            }
                             if record.status == AgentTaskStatus::Running && record.raw_read_authorization_pending {
                                 let authorize = ui.button("Authorize task BIN byte read…");
                                 school_help::show_custom_for_response(ui.ctx(), &authorize, school_me_mode, school_help::SchoolHelpId::NookLinkChallenge);
@@ -23229,6 +23293,7 @@ impl TunerApp {
                         match &challenge.action {
                             NookLinkChallengeAction::LongStart { task_id } => { ui.label(format!("Start long/complex task {task_id}")); }
                             NookLinkChallengeAction::RawRead { task_id } => { ui.label(format!("Authorize raw BIN reads for task {task_id}")); }
+                            NookLinkChallengeAction::LiveTelemetry { task_id, .. } => { ui.label(format!("Authorize the current live ECU session for task {task_id}")); }
                             NookLinkChallengeAction::SaveAs { task_id, path, .. } => {
                                 ui.label(format!("Save As for task {task_id}"));
                                 ui.label(format!("Destination: {}", path.display()));
@@ -24276,13 +24341,15 @@ impl eframe::App for TunerApp {
         self.show_settings(&context);
         self.agent_tasks
             .revoke_stale_raw_reads(self.workspace.data_revision());
+        self.live_ecu.sync_xdf(self.workspace.xdf.as_ref());
+        self.agent_tasks
+            .revoke_live_telemetry(self.live_ecu.active_session_id().as_deref());
         self.show_nooklink_setup(&context);
         self.show_project_notepad_window(&context);
         self.live_ecu.show(
             &context,
             self.workspace.bin.as_ref(),
             self.workspace.xdf.as_ref(),
-            self.workspace.data_revision(),
         );
         self.show_startup_restore_prompt(&context);
         self.show_xdf_reuse_prompt(&context);

@@ -276,10 +276,25 @@ are a possible later direction, not part of the initial workflow. See the
 
 ## ECU integration
 
-Tools → Live ECU can validate a profile against the open BIN and XDF and replay
-synthetic telemetry. The Ford Flex MEDG9.8.1 roadmap includes bench telemetry
-and calibration writes confirmed by ECU readback.
-See the [live ECU integration plan](docs/superpowers/plans/2026-12-04-live-ecu-integration.md).
+**Tools → Live ECU** provides read-only Ford Flex MEDG9.8.1 telemetry and
+recording through a Tactrix OpenPort 2.0, starting with strategy `BA8A-14C204-KE`.
+The app prefers the corrected v2 TEL1 source and supports fallback polling for
+the matching v1 or stock strategy. Channel quality and measured rates appear
+beside the rolling trace. The panel can also validate a local profile against
+the open BIN and XDF and replay synthetic telemetry.
+
+Build the Windows x86 helper with
+`cargo build --release -p tuner-j2534-helper --target i686-pc-windows-msvc`.
+Place `tuner-j2534-helper.exe` from that target’s release directory beside
+`tuner-app.exe` and install the OpenPort J2534 driver. In the panel, choose
+**Connect**, then **Start Recording**, **Mark**, **Stop**, and **Save Log…**.
+A finished or interrupted recording stays available in the app until it is
+saved to a new JSON file. NookLink tasks can request desktop authorization to
+read the same live stream. Exact firmware identity and adapter behavior on the
+vehicle still require bench verification. See the [adapter
+interface](docs/live-ecu-adapters.md), [NookLink telemetry
+protocol](docs/tuner-ui-ipc.md#live-ecu-telemetry) and [live ECU integration
+plan](docs/superpowers/plans/2026-12-04-live-ecu-integration.md).
 
 ## Local agent protocol
 

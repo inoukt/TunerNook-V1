@@ -21,6 +21,13 @@ const MAX_CONNECTIONS: usize = 8;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LiveTraceRequest {
+    pub window_ms: u64,
+    pub sample_limit: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct UiIpcRequest {
     #[serde(default)]
     pub protocol: Option<String>,
@@ -33,6 +40,8 @@ pub(crate) struct UiIpcRequest {
     pub agent_task: Option<AgentTaskCommand>,
     #[serde(default)]
     pub task_id: Option<String>,
+    #[serde(default)]
+    pub live_trace: Option<LiveTraceRequest>,
     #[serde(default)]
     pub command: Option<String>,
     #[serde(default)]
@@ -152,6 +161,7 @@ impl UiIpcRequest {
             action: action.to_string(),
             agent_task: None,
             task_id: None,
+            live_trace: None,
             command: None,
             path: None,
             semantic_id: (!semantic_id.is_empty()).then(|| semantic_id.to_string()),
@@ -629,7 +639,7 @@ fn serve_connection(
                 break;
             }
         };
-        let response = match serde_json::from_str::<UiIpcRequest>(request_line) {
+        let response = match parse_request(request_line) {
             Ok(request) => authenticate_and_enqueue(request, &sender, &token, &stop),
             Err(error) => {
                 UiIpcResponse::error(None, "request", format!("Invalid JSONL request: {error}"))
@@ -640,6 +650,24 @@ fn serve_connection(
             break;
         }
     }
+}
+
+fn parse_request(line: &str) -> serde_json::Result<UiIpcRequest> {
+    let request: UiIpcRequest = serde_json::from_str(line)?;
+    if request.action.trim() == "live_telemetry" {
+        let fields: serde_json::Map<String, Value> = serde_json::from_str(line)?;
+        if fields.keys().any(|field| {
+            !matches!(
+                field.as_str(),
+                "protocol" | "token" | "request_id" | "action" | "task_id" | "live_trace"
+            )
+        }) {
+            return Err(serde::de::Error::custom(
+                "live_telemetry accepts only a task ID and trace bounds.",
+            ));
+        }
+    }
+    Ok(request)
 }
 
 fn authenticate_and_enqueue(
@@ -716,6 +744,22 @@ mod tests {
     }
 
     #[test]
+    fn live_ecu_wire_action_rejects_unrelated_top_level_parameters() {
+        let valid = r#"{"protocol":"tuner-ui/v1","token":"synthetic","action":"live_telemetry","task_id":"id","live_trace":{"window_ms":1000,"sample_limit":0}}"#;
+        assert!(parse_request(valid).is_ok());
+        for extra in [
+            r#""path":"trace.json""#,
+            r#""byte_offset":22"#,
+            r#""raw_address":23"#,
+        ] {
+            let envelope = &valid[..valid.len() - 1];
+            let invalid = format!("{envelope},{extra}}}");
+            assert!(serde_json::from_str::<UiIpcRequest>(&invalid).is_ok());
+            assert!(parse_request(&invalid).is_err());
+        }
+    }
+
+    #[test]
     fn local_server_authenticates_and_round_trips_a_request() {
         let manifest = std::env::temp_dir().join(format!(
             "tunernook-ui-ipc-test-{}-{}.json",
@@ -754,6 +798,7 @@ mod tests {
                 action: "ping".to_string(),
                 agent_task: None,
                 task_id: None,
+                live_trace: None,
                 command: None,
                 path: None,
                 semantic_id: None,

@@ -16,6 +16,7 @@ tuner-core = { path = "../tuner-core" }
 tuner-cal = { path = "../tuner-cal" }
 tuner-xdf = { path = "../tuner-xdf" }
 tuner-transfer = { path = "../tuner-transfer" }
+tuner-j2534-helper = { path = "../tuner-j2534-helper" }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_SystemServices"] }

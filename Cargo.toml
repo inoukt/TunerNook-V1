@@ -8,5 +8,6 @@ members = [
     "crates/tuner-xdf",
     "crates/tuner-transfer",
     "crates/tuner-app",
+    "crates/tuner-j2534-helper",
 ]
 default-members = ["crates/tuner-cli"]

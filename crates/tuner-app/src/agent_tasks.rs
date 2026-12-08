@@ -339,6 +339,13 @@ impl std::error::Error for AgentTaskError {}
 pub struct AgentTaskStore {
     records: BTreeMap<String, AgentTaskRecord>,
     history_events: Vec<AgentTaskHistoryItem>,
+    live_access: BTreeMap<String, LiveAccess>,
+}
+
+#[derive(Debug)]
+struct LiveAccess {
+    session_id: String,
+    approved: bool,
 }
 
 impl AgentTaskStore {
@@ -371,6 +378,7 @@ impl AgentTaskStore {
         let task_id = format!("{}-{timestamp}-{counter:020}", std::process::id());
         if let Some(task_id) = evict {
             self.records.remove(&task_id);
+            self.live_access.remove(&task_id);
         }
         self.records.insert(
             task_id.clone(),
@@ -424,6 +432,75 @@ impl AgentTaskStore {
         record.level = Some(level);
         record.status = AgentTaskStatus::Running;
         Ok(())
+    }
+
+    pub(crate) fn request_live_telemetry(
+        &mut self,
+        task_id: &str,
+        session_id: &str,
+    ) -> Result<bool, AgentTaskError> {
+        let task = self.running_record_mut(task_id)?;
+        if !matches!(
+            task.capability,
+            AgentCapability::Diagnostics
+                | AgentCapability::TuningHelp
+                | AgentCapability::AutomationEditing
+        ) {
+            return Err(task_error(
+                "This task capability does not permit live telemetry.",
+            ));
+        }
+        if let Some(access) = self
+            .live_access
+            .get(task_id)
+            .filter(|access| access.session_id == session_id)
+        {
+            return Ok(access.approved);
+        }
+        self.live_access.insert(
+            task_id.to_owned(),
+            LiveAccess {
+                session_id: session_id.to_owned(),
+                approved: false,
+            },
+        );
+        Ok(false)
+    }
+
+    pub(crate) fn pending_live_session(&self, task_id: &str) -> Option<&str> {
+        let task = self.records.get(task_id)?;
+        if task.status != AgentTaskStatus::Running {
+            return None;
+        }
+        self.live_access
+            .get(task_id)
+            .filter(|access| !access.approved)
+            .map(|access| access.session_id.as_str())
+    }
+
+    pub(crate) fn allow_live_telemetry(
+        &mut self,
+        task_id: &str,
+        session_id: &str,
+    ) -> Result<(), AgentTaskError> {
+        self.running_record_mut(task_id)?;
+        let access = self
+            .live_access
+            .get_mut(task_id)
+            .filter(|access| access.session_id == session_id)
+            .ok_or_else(|| task_error("No live telemetry request matches this session."))?;
+        access.approved = true;
+        Ok(())
+    }
+
+    pub(crate) fn revoke_live_telemetry(&mut self, session_id: Option<&str>) {
+        self.live_access.retain(|task_id, access| {
+            session_id == Some(access.session_id.as_str())
+                && self
+                    .records
+                    .get(task_id)
+                    .is_some_and(|task| task.status == AgentTaskStatus::Running)
+        });
     }
 
     pub fn request_raw_read_authorization(&mut self, task_id: &str) -> Result<(), AgentTaskError> {
