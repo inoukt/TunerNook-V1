@@ -878,21 +878,38 @@ fn plan_id_for(
     destination_bin_sha256: &str,
     options: &TransferOptions,
 ) -> String {
-    let selected = options
-        .selected
-        .as_ref()
-        .map(|values| values.iter().cloned().collect::<Vec<_>>().join("\0"))
-        .unwrap_or_default();
-    let approved = options
-        .approved_address_reviews
-        .iter()
-        .cloned()
-        .collect::<Vec<_>>()
-        .join("\0");
-    let canonical = format!(
-        "{TRANSFER_PLAN_VERSION}\0{source_xdf_sha256}\0{destination_xdf_sha256}\0{source_bin_sha256}\0{destination_bin_sha256}\0{selected}\0{approved}"
-    );
-    sha256_hex(canonical.as_bytes())
+    fn append_field(bytes: &mut Vec<u8>, field: &str) {
+        bytes.extend_from_slice(&(field.len() as u64).to_be_bytes());
+        bytes.extend_from_slice(field.as_bytes());
+    }
+
+    fn append_ids(bytes: &mut Vec<u8>, ids: &BTreeSet<String>) {
+        bytes.extend_from_slice(&(ids.len() as u64).to_be_bytes());
+        for id in ids {
+            append_field(bytes, id);
+        }
+    }
+
+    // Version the digest independently of the serialized plan schema.
+    let mut canonical = b"tuner-transfer-plan-id/v2\0".to_vec();
+    for field in [
+        TRANSFER_PLAN_VERSION,
+        source_xdf_sha256,
+        destination_xdf_sha256,
+        source_bin_sha256,
+        destination_bin_sha256,
+    ] {
+        append_field(&mut canonical, field);
+    }
+    match &options.selected {
+        None => canonical.push(0),
+        Some(ids) => {
+            canonical.push(1);
+            append_ids(&mut canonical, ids);
+        }
+    }
+    append_ids(&mut canonical, &options.approved_address_reviews);
+    sha256_hex(&canonical)
 }
 
 #[cfg(test)]
@@ -904,6 +921,20 @@ mod tests {
             "<XDFFORMAT><XDFCONSTANT uniqueid=\"rpm\" address=\"{address}\" elementsizebits=\"16\"><title>{title}</title></XDFCONSTANT></XDFFORMAT>"
         );
         XdfDocument::parse(source.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn transfer_plan_ids_distinguish_all_parameters_from_an_empty_selection() {
+        let definition = xdf("0x01", "RPM");
+        let source = BinDocument::from_bytes(vec![0, 0x34, 0x12, 0]);
+        let destination = BinDocument::from_bytes(vec![0; 4]);
+        let build = |options: &TransferOptions| {
+            TransferPlan::build(&definition, &definition, &source, &destination, options)
+        };
+        let all = build(&TransferOptions::all());
+        let empty = build(&TransferOptions::selected(Vec::<String>::new()));
+        assert_eq!((all.selected_count, empty.selected_count), (1, 0));
+        assert_ne!(all.plan_id, empty.plan_id);
     }
 
     #[test]

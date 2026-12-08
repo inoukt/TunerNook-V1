@@ -79,6 +79,10 @@ BIN and XDF files.
 - `tuner-transfer`: exact-XDF-gated semantic transfer planning, compatibility checks, address-review gates, overlap/conflict detection, stale-hash protection, and atomic application.
 - `tuner-cli`: JSON-result, scriptable commands for inspection, comparison, and one-byte edit/export workflows.
 - `tuner-api`: local JSONL agent process over stdin/stdout with capability discovery, inspection, comparison, dry-run planning, and explicit edit/export requests.
+  For transfer requests, omit `selected` to include all eligible parameters,
+  or supply an array of parameter IDs. An empty array selects no parameters.
+  Regenerate pending transfer plans when upgrading to beta.6 because the plan ID
+  encoding changed.
 - `tuner-app`: native `egui` desktop shell with independent BIN/XDF loading,
   safe cell editing, undo/redo, Save As, layout/theme/density controls,
   command-palette shortcuts, category-first parameter browsing, favorites and
@@ -269,6 +273,28 @@ permanent TunerNook features through source changes and tests; accepting them
 into the product remains a developer/user decision. Optional runtime add-ons
 are a possible later direction, not part of the initial workflow. See the
 [NookLink workflow design](docs/superpowers/specs/2026-09-23-nooklink-agent-workflow-design.md).
+
+## ECU integration
+
+**Tools → Live ECU** provides read-only Ford Flex MEDG9.8.1 telemetry and
+recording through a Tactrix OpenPort 2.0, starting with strategy `BA8A-14C204-KE`.
+The app prefers the corrected v2 TEL1 source and supports fallback polling for
+the matching v1 or stock strategy. Channel quality and measured rates appear
+beside the rolling trace. The panel can also validate a local profile against
+the open BIN and XDF and replay synthetic telemetry.
+
+Build the Windows x86 helper with
+`cargo build --release -p tuner-j2534-helper --target i686-pc-windows-msvc`.
+Place `tuner-j2534-helper.exe` from that target’s release directory beside
+`tuner-app.exe` and install the OpenPort J2534 driver. In the panel, choose
+**Connect**, then **Start Recording**, **Mark**, **Stop**, and **Save Log…**.
+A finished or interrupted recording stays available in the app until it is
+saved to a new JSON file. NookLink tasks can request desktop authorization to
+read the same live stream. Exact firmware identity and adapter behavior on the
+vehicle still require bench verification. See the [adapter
+interface](docs/live-ecu-adapters.md), [NookLink telemetry
+protocol](docs/tuner-ui-ipc.md#live-ecu-telemetry) and [live ECU integration
+plan](docs/superpowers/plans/2026-12-04-live-ecu-integration.md).
 
 ## Local agent protocol
 

@@ -5,7 +5,9 @@ For user-led agent setup, task approval, raw-read authorization, and Save As con
 TunerNook exposes a local-only JSONL bridge for development tools and AI agents. It binds to
 `127.0.0.1` on an ephemeral port and writes the port plus a per-launch token to
 `ui-ipc-v1.json` beside the normal TunerNook settings file. The bridge is not reachable from
-other machines.
+other machines. The token uses 256 bits of operating-system randomness. The
+manifest is created with owner-only access and replaces the previous directory
+entry. On Windows the settings volume must support persistent ACLs.
 
 Read the manifest, connect to its `host` and `port`, and send one JSON object per line. Every
 request must include the manifest `protocol` and `token`:
@@ -13,6 +15,10 @@ request must include the manifest `protocol` and `token`:
 ```json
 {"protocol":"tuner-ui/v1","token":"…","request_id":"1","action":"state"}
 ```
+
+The listener admits up to eight concurrent connections. Each JSONL payload
+can be up to 1,000,000 bytes, excluding an optional UTF-8 BOM and line ending.
+An oversized frame closes that connection after an error response.
 
 The first useful calls are:
 
@@ -136,11 +142,16 @@ approval; the app does not launch an agent. The returned `task_id` is used for s
 Use Fail instead of Submit when the agent cannot complete a running task. Progress accepts an
 optional percentage from 0 to 100. Poll returns the current task record, including `status`;
 the user starts or cancels the task and accepts or rejects submitted findings in the NookLink
-window. A proposed cell edit is reviewed and applied only through the app's validated path.
+window. Only `tuning_help` and `automation_editing` can propose BIN cell edits,
+and their engineering values must be finite. A proposed cell edit is reviewed
+and applied only through the app's validated path.
 Quick tasks and ordinary state/table/map inspection are puzzle-free. User-marked Long/complex
 starts, direct raw byte-range reads, proposal Apply, and NookLink-requested BIN/XDF Save As
 require a fresh in-app arithmetic challenge. It is a consent checkpoint, not proof of human
 presence, and challenge prompts and answers never appear in IPC.
+Raw BIN read approval belongs to the captured BIN/XDF and workspace data
+revision. Changing either active document or editing its data revokes any
+pending or granted approval for that task. Start a new task for the new state.
 
 `xdf_authoring` is a dedicated capability. It accepts typed definition operations—not XML—for
 adding/replacing/deleting/reordering definitions, changing header/categories, and setting axes,
@@ -194,6 +205,46 @@ BIN. The first unauthorized request asks the user for the challenge; retry after
 {"protocol":"tuner-ui/v1","token":"…","request_id":"t6","action":"read_bin_bytes","task_id":"<task-id>","byte_offset":288,"byte_length":32}
 {"protocol":"tuner-ui/v1","token":"…","request_id":"t7","action":"save_as","task_id":"<running-task-id>","path":"C:/tuning/candidate.bin"}
 ```
+
+### Live ECU telemetry
+
+Open **Tools → Live ECU** and connect the adapter in the desktop app. Authenticate to
+the local `tuner-ui/v1` endpoint with its bearer token. Start a Diagnostics,
+Tuning Help, or Automation Editing task and have the desktop operator start it.
+The first valid telemetry request creates an **Authorize live telemetry…** prompt
+for that task in NookLink. Retry after the operator completes the desktop
+challenge.
+
+```json
+{"protocol":"tuner-ui/v1","token":"…","request_id":"live-1","action":"live_telemetry","task_id":"<running-task-id>","live_trace":{"window_ms":2500,"sample_limit":64}}
+```
+
+The response contains a `snapshot` and a `recent` array in oldest-first order.
+Set `sample_limit` to zero to request the snapshot alone. The recent trace accepts
+`window_ms` from 1 to 5,000 and `sample_limit` from 0 to 128. The snapshot includes the
+ECU strategy, observed telemetry layout, firmware verification status, profile and
+XDF identities when available, slot, shadow status, measured rates, and poll
+statistics. The adapter advertises `capabilities.channels`, `capabilities.slot_status`,
+and `capabilities.overlay_status`. The channel quality in each sample describes
+current availability for the active ECU source. The latest sample is the same sample used by the panel. Cite its
+`snapshot.session_id` and `sequence` together. The `frame_counter` is the ECU’s raw
+counter when the backend has one and may roll over. `received_ms`, `observed_ms`
+and `as_of_ms` use the app’s monotonic clock. They are meaningful within the app
+run.
+
+Each channel contains its value, unit, observation time, source, and quality
+(`fresh`, `held`, `stale`, or `unavailable`). Historical samples retain the quality
+at publication. The snapshot ages its latest observations at request time.
+A slower OBD MAP observation retains its own timestamp across newer ECU frames.
+Manifold pressure, throttle-inlet pressure, and barometric pressure have
+separate channels. Unvalidated torque has an unavailable value. An observed
+strategy or TEL1 layout does not establish the exact firmware identity.
+
+Authorization is revoked when the task stops running or the live session ends
+or is replaced, including a detected slot or bound XDF change. The next session
+requires new desktop authorization. The action accepts only the authenticated
+envelope, task ID, and trace bounds. It has no file, raw memory, recording
+control, or ECU write operations.
 
 Project settings retain the latest 50 bounded decision summaries per BIN identity, including
 the captured workspace data revision as provenance. They do not retain the task goal, full
@@ -316,3 +367,21 @@ Requests are queued onto the UI thread, so edits, table focus, persistence, and 
 effects have one source of truth. Responses include `ok`, `message`, and, when useful, a
 structured `data` snapshot. The server accepts multiple requests on one connection and closes
 its manifest when the app exits normally.
+
+### Stage a live ECU edit
+
+A running **Tuning Help** or **Automation Editing** task with desktop-approved live
+telemetry access can submit one engineering-value proposal for the current ECU
+session. Load the matching profile in Live ECU and read a recent trace before
+submitting the proposal. Use the snapshot session ID, profile SHA-256, and fresh
+active slot. Specify zero-based XDF cell coordinates and cite one to sixteen distinct
+sample sequence IDs from the current bounded live trace.
+
+```json
+{"protocol":"tuner-ui/v1","token":"…","request_id":"live-edit-1","action":"live_edit_proposal","task_id":"<running-task-id>","live_edit":{"session_id":"<snapshot-session-id>","profile_sha256":"<snapshot-profile-sha256>","map_slot":1,"parameter_id":"table:uid:example","row":0,"column":1,"engineering_value":0.82,"evidence_sequences":[31,32]}}
+```
+
+A successful response opens the staged diff in **Live ECU**. The operator reviews
+the proposed value and cited samples there. OpenPort runs in read-only observe
+mode while ECU firmware and layout identity remain unverified. Applying, undoing,
+or reverting an ECU edit requires desktop controls.

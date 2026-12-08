@@ -66,6 +66,7 @@ pub use table_colors::{color_range_for_values, table_cell_fill};
 
 mod school_help;
 
+mod live_ecu;
 mod operations;
 pub use operations::{
     OperationCoordinator, OperationInfo, OperationKind, OperationPayload, OperationResult,
@@ -327,10 +328,14 @@ fn compile_axis_conversion(
 fn compare_mode_label(mode: CompareValueMode) -> &'static str {
     match mode {
         CompareValueMode::Destination => "Destination",
-        CompareValueMode::Source => "Compare",
+        CompareValueMode::Source => "Compare BIN",
         CompareValueMode::AbsoluteDelta => "Delta",
         CompareValueMode::PercentDelta => "% Delta",
     }
+}
+
+fn compare_bin_accent() -> egui::Color32 {
+    egui::Color32::from_rgb(232, 169, 70)
 }
 
 fn parse_hex_display_format(value: &str) -> Option<HexDisplayFormat> {
@@ -410,6 +415,18 @@ fn quick_action_button_response(
         .fill(fill)
         .stroke(egui::Stroke::new(1.0, fill.gamma_multiply(1.35))),
     )
+}
+
+fn table_control_row(ui: &mut egui::Ui, height: f32, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let width = ui.available_width();
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |row| {
+            row.set_height(height);
+            add_contents(row);
+        },
+    );
 }
 
 fn scale_margin(margin: egui::Margin, factor: f32) -> egui::Margin {
@@ -1807,6 +1824,7 @@ pub enum BuiltinCommand {
     ResetWorkspaceWindows,
     WorkspaceSlot(u8),
     DebugReport,
+    LiveEcu,
     LayoutStandard,
     LayoutDataEntry,
     LayoutDiagnostics,
@@ -2295,6 +2313,14 @@ impl CommandRegistry {
                     BuiltinCommand::DebugReport,
                 ),
                 command(
+                    "tools.live-ecu",
+                    "Live ECU…",
+                    "Tools",
+                    "Validate an ECU profile or replay synthetic telemetry",
+                    None,
+                    BuiltinCommand::LiveEcu,
+                ),
+                command(
                     "view.layout-standard",
                     "Standard Layout",
                     "View",
@@ -2604,6 +2630,7 @@ fn command_availability(target: BuiltinCommand, state: &WorkspaceState) -> (bool
         | BuiltinCommand::ResetTableLayout
         | BuiltinCommand::WorkspaceSlot(_)
         | BuiltinCommand::DebugReport
+        | BuiltinCommand::LiveEcu
         | BuiltinCommand::LayoutStandard
         | BuiltinCommand::LayoutDataEntry
         | BuiltinCommand::LayoutDiagnostics
@@ -5207,6 +5234,10 @@ enum NookLinkChallengeAction {
     RawRead {
         task_id: String,
     },
+    LiveTelemetry {
+        task_id: String,
+        session_id: String,
+    },
     SaveAs {
         task_id: String,
         path: PathBuf,
@@ -5341,6 +5372,7 @@ fn proposed_xdf_operation_label(
 
 pub struct TunerApp {
     pub workspace: WorkspaceState,
+    live_ecu: live_ecu::Panel,
     pub compare: CompareWorkspaceState,
     pub hex_editor: HexEditorState,
     pub map_finder: MapFinderState,
@@ -5383,6 +5415,7 @@ pub struct TunerApp {
     formula_editor_draft: String,
     pub operations: OperationCoordinator,
     ui_ipc: Option<ui_ipc::UiIpcServer>,
+    ui_ipc_waker_attached: bool,
     agent_tasks: AgentTaskStore,
     xdf_editor: xdf_editor::XdfEditorState,
     agent_task_draft_revisions: BTreeMap<String, u64>,
@@ -5392,6 +5425,7 @@ pub struct TunerApp {
     nooklink_challenge: Option<NookLinkChallenge>,
     nooklink_answer: String,
     persistence_enabled: bool,
+    last_viewport_title: String,
     preferences_dirty: bool,
     project_preferences_dirty: bool,
     category_state_sync_pending: bool,
@@ -5727,6 +5761,13 @@ impl TunerApp {
         });
     }
 
+    fn challenge_nooklink_live_telemetry(&mut self, task_id: &str, session_id: &str) {
+        self.new_nooklink_challenge(NookLinkChallengeAction::LiveTelemetry {
+            task_id: task_id.to_string(),
+            session_id: session_id.to_string(),
+        });
+    }
+
     fn challenge_nooklink_raw_read(&mut self, task_id: &str) {
         self.new_nooklink_challenge(NookLinkChallengeAction::RawRead {
             task_id: task_id.into(),
@@ -6058,17 +6099,27 @@ impl TunerApp {
                 .agent_tasks
                 .approve_start(&task_id, AgentTaskLevel::LongComplex)
                 .map_err(|error| error.message),
-            NookLinkChallengeAction::RawRead { task_id } => self
-                .workspace
-                .bin
-                .as_ref()
-                .map(|bin| sha256_hex(bin.bytes()))
-                .ok_or_else(|| "No BIN is loaded.".to_string())
-                .and_then(|hash| {
+            NookLinkChallengeAction::RawRead { task_id } => {
+                let current = self.current_agent_document_identity();
+                self.agent_tasks
+                    .allow_raw_reads(&task_id, &current)
+                    .map_err(|error| error.message)
+            }
+            NookLinkChallengeAction::LiveTelemetry {
+                task_id,
+                session_id,
+            } => {
+                self.live_ecu.sync_xdf(self.workspace.xdf.as_ref());
+                let current = self.live_ecu.active_session_id();
+                self.agent_tasks.revoke_live_telemetry(current.as_deref());
+                if current.as_deref() == Some(session_id.as_str()) {
                     self.agent_tasks
-                        .allow_raw_reads(&task_id, &hash)
+                        .allow_live_telemetry(&task_id, &session_id)
                         .map_err(|error| error.message)
-                }),
+                } else {
+                    Err("The live ECU session changed. Request live telemetry again.".into())
+                }
+            }
             NookLinkChallengeAction::SaveAs {
                 task_id,
                 path,
@@ -6223,6 +6274,7 @@ impl TunerApp {
             formula_editor_draft: String::new(),
             operations: OperationCoordinator::default(),
             ui_ipc,
+            ui_ipc_waker_attached: false,
             agent_tasks: AgentTaskStore::default(),
             xdf_editor: xdf_editor::XdfEditorState::default(),
             agent_task_draft_revisions: BTreeMap::new(),
@@ -6232,6 +6284,8 @@ impl TunerApp {
             nooklink_challenge: None,
             nooklink_answer: String::new(),
             persistence_enabled: true,
+            live_ecu: live_ecu::Panel::default(),
+            last_viewport_title: APP_TITLE.to_string(),
             preferences_dirty: false,
             project_preferences_dirty: false,
             category_state_sync_pending: false,
@@ -6297,6 +6351,7 @@ impl TunerApp {
             formula_editor_draft: String::new(),
             operations: OperationCoordinator::default(),
             ui_ipc: None,
+            ui_ipc_waker_attached: false,
             agent_tasks: AgentTaskStore::default(),
             xdf_editor: xdf_editor::XdfEditorState::default(),
             agent_task_draft_revisions: BTreeMap::new(),
@@ -6306,6 +6361,8 @@ impl TunerApp {
             nooklink_challenge: None,
             nooklink_answer: String::new(),
             persistence_enabled: false,
+            live_ecu: live_ecu::Panel::default(),
+            last_viewport_title: APP_TITLE.to_string(),
             preferences_dirty: false,
             project_preferences_dirty: false,
             category_state_sync_pending: false,
@@ -6333,6 +6390,30 @@ impl TunerApp {
                 .as_ref()
                 .and_then(|xdf| xdf.source_path.as_deref())
         })
+    }
+
+    fn main_viewport_title(&self) -> String {
+        let bin_name = self
+            .workspace
+            .bin_path
+            .as_deref()
+            .and_then(Path::file_name)
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "none".to_string());
+        let xdf_name = self
+            .current_xdf_path()
+            .and_then(Path::file_name)
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "none".to_string());
+        format!("{APP_TITLE} · BIN: {bin_name} · XDF: {xdf_name}")
+    }
+
+    fn sync_main_viewport_title(&mut self, context: &egui::Context) {
+        let title = self.main_viewport_title();
+        if title != self.last_viewport_title {
+            context.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.last_viewport_title = title;
+        }
     }
 
     fn catalog_summaries(&mut self) -> &[CatalogEntry] {
@@ -7219,6 +7300,9 @@ impl TunerApp {
     ) -> Result<(), WorkspaceError> {
         self.compare.mode = mode;
         self.compare.selected_semantic_id = Some(semantic_id.to_string());
+        if mode != CompareValueMode::Destination {
+            self.pending_grid_paste_table = None;
+        }
         if mode == CompareValueMode::Destination {
             Ok(())
         } else {
@@ -9785,6 +9869,13 @@ impl TunerApp {
     }
 
     fn poll_ui_ipc(&mut self, context: &egui::Context) {
+        if !self.ui_ipc_waker_attached {
+            if let Some(server) = &self.ui_ipc {
+                let ctx = context.clone();
+                server.set_waker(std::sync::Arc::new(move || ctx.request_repaint()));
+                self.ui_ipc_waker_attached = true;
+            }
+        }
         const MAX_REQUESTS_PER_FRAME: usize = 32;
         let mut processed = 0;
         while processed < MAX_REQUESTS_PER_FRAME {
@@ -9797,9 +9888,6 @@ impl TunerApp {
         }
         if processed == MAX_REQUESTS_PER_FRAME {
             context.request_repaint();
-        }
-        if self.ui_ipc.is_some() {
-            context.request_repaint_after(Duration::from_millis(50));
         }
     }
 
@@ -10035,6 +10123,8 @@ impl TunerApp {
     }
 
     fn handle_ui_ipc_request(&mut self, request: &ui_ipc::UiIpcRequest) -> ui_ipc::UiIpcResponse {
+        self.agent_tasks
+            .revoke_stale_raw_reads(self.workspace.data_revision());
         let action = request.action.trim();
         if action.is_empty() {
             return ui_ipc::UiIpcResponse::error(
@@ -10053,6 +10143,7 @@ impl TunerApp {
                         "agent_task requires a task payload.",
                     );
                 };
+                let is_poll = matches!(command, AgentTaskCommand::Poll { .. });
                 let result = match command {
                     AgentTaskCommand::Start { capability, goal } => {
                         if self.operations.is_busy()
@@ -10121,7 +10212,9 @@ impl TunerApp {
                         self.agent_tasks.fail(&task_id, message).map(|()| task_id)
                     }
                 };
-                self.flush_agent_task_history();
+                if !is_poll {
+                    self.flush_agent_task_history();
+                }
                 match result.and_then(|id| self.agent_tasks.poll(&id)) {
                     Ok(record) => {
                         ui_ipc::UiIpcResponse::ok(request, "Agent task state.", Some(json!(record)))
@@ -10129,6 +10222,71 @@ impl TunerApp {
                     Err(error) => {
                         ui_ipc::UiIpcResponse::error(Some(request), action, error.message)
                     }
+                }
+            }
+            "live_edit_proposal" => {
+                let error = |message: &str| ui_ipc::UiIpcResponse::error(Some(request), action, message);
+                let (Some(task_id), Some(intent)) = (request.task_id.as_deref(), request.live_edit.as_ref()) else {
+                    return error("A live proposal requires a task ID and a typed live edit.");
+                };
+                self.live_ecu.sync_xdf(self.workspace.xdf.as_ref());
+                let session = self.live_ecu.active_session_id();
+                self.agent_tasks.revoke_live_telemetry(session.as_deref());
+                if session.as_deref() != Some(intent.session_id.as_str()) {
+                    return error("The live ECU session changed. Request live telemetry again.");
+                }
+                if let Err(reason) = self.agent_tasks.authorize_live_proposal(task_id, &intent.session_id) {
+                    return error(&reason.message);
+                }
+                match self.live_ecu.stage_agent(
+                    task_id, intent.clone(), self.workspace.bin.as_ref(), self.workspace.xdf.as_ref(),
+                ) {
+                    Ok(()) => ui_ipc::UiIpcResponse::ok(request, "Live proposal staged for desktop review.", None),
+                    Err(reason) => error(&reason),
+                }
+            }
+            "live_telemetry" => {
+                let error = |message: &str| ui_ipc::UiIpcResponse::error(Some(request), action, message);
+                if request.path.is_some() || request.byte_offset.is_some()
+                    || request.byte_length.is_some() || request.hex.is_some()
+                {
+                    return error("Live telemetry accepts only a task ID and trace bounds.");
+                }
+                let (Some(task_id), Some(trace)) = (request.task_id.as_deref(), request.live_trace.as_ref()) else {
+                    return error("Live telemetry requires a task ID and trace bounds.");
+                };
+                if !(1..=live_ecu::LIVE_AGENT_WINDOW_MS).contains(&trace.window_ms)
+                    || trace.sample_limit > live_ecu::LIVE_AGENT_SAMPLE_LIMIT
+                {
+                    return error("Live telemetry requires window_ms from 1 to 5000 and sample_limit from 0 to 128.");
+                }
+                self.live_ecu.sync_xdf(self.workspace.xdf.as_ref());
+                let session_id = self.live_ecu.active_session_id();
+                self.agent_tasks.revoke_live_telemetry(session_id.as_deref());
+                let Some(session_id) = session_id else {
+                    return error("No live ECU session is streaming.");
+                };
+                match self.agent_tasks.request_live_telemetry(task_id, &session_id) {
+                    Ok(true) => {}
+                    Ok(false) => return error("Live telemetry requires desktop authorization for this task and session."),
+                    Err(reason) => return error(&reason.message),
+                }
+                match self.live_ecu.live_view(trace.window_ms, trace.sample_limit) {
+                    Some(mut view) if view.snapshot.session_id == session_id => {
+                        if let Some(wanted) = &trace.channels {
+                            if let Some(latest) = &mut view.snapshot.latest {
+                                latest.packet.channels.retain(|ch, _| wanted.contains(ch));
+                            }
+                            for sample in &mut view.recent {
+                                sample
+                                    .packet
+                                    .channels
+                                    .retain(|ch, _| wanted.contains(ch));
+                            }
+                        }
+                        ui_ipc::UiIpcResponse::ok(request, "Live ECU telemetry.", Some(json!(view)))
+                    }
+                    _ => error("The live ECU session changed. Request live telemetry again."),
                 }
             }
             "read_bin_bytes" => {
@@ -10146,26 +10304,13 @@ impl TunerApp {
                         "read_bin_bytes requires a running task ID.",
                     );
                 };
-                let (task_running, task_bin_sha256, raw_read_authorized) = match self
-                    .agent_tasks
-                    .poll(task_id)
-                {
-                    Ok(record) => (
-                        record.status == AgentTaskStatus::Running,
-                        record.document_identity.bin_sha256.clone(),
-                        record.raw_read_authorized,
-                    ),
+                let current = self.current_agent_document_identity();
+                let raw_read_authorized = match self.agent_tasks.raw_read_is_authorized(task_id, &current) {
+                    Ok(authorized) => authorized,
                     Err(error) => {
                         return ui_ipc::UiIpcResponse::error(Some(request), action, error.message);
                     }
                 };
-                if !task_running {
-                    return ui_ipc::UiIpcResponse::error(
-                        Some(request),
-                        action,
-                        "read_bin_bytes requires a running task.",
-                    );
-                }
                 let Some(bin) = self.workspace.bin.as_ref() else {
                     return ui_ipc::UiIpcResponse::error(
                         Some(request),
@@ -10173,14 +10318,6 @@ impl TunerApp {
                         "No BIN is loaded.",
                     );
                 };
-                let bin_sha256 = sha256_hex(bin.bytes());
-                if task_bin_sha256.as_deref() != Some(bin_sha256.as_str()) {
-                    return ui_ipc::UiIpcResponse::error(
-                        Some(request),
-                        action,
-                        "The active BIN identity differs from the task source; start a new task.",
-                    );
-                }
                 if !raw_read_authorized {
                     if let Err(error) = self.agent_tasks.request_raw_read_authorization(task_id) {
                         return ui_ipc::UiIpcResponse::error(Some(request), action, error.message);
@@ -10222,7 +10359,7 @@ impl TunerApp {
                     "BIN bytes.",
                     Some(json!({
                         "offset": offset, "length": length, "hex": hex,
-                        "bin_sha256": bin_sha256, "dirty": bin.is_dirty(),
+                        "bin_sha256": current.bin_sha256, "dirty": bin.is_dirty(),
                     })),
                 )
             }
@@ -11712,12 +11849,12 @@ impl TunerApp {
             .entries(&self.workspace)
             .into_iter()
             .map(|entry| {
-                let busy_reason = match &entry.descriptor.target {
-                    CommandTarget::Builtin(command) => self.operation_block_reason(*command),
+                let blocked_reason = match &entry.descriptor.target {
+                    CommandTarget::Builtin(command) => self.command_block_reason(*command),
                     CommandTarget::Extension { .. } => None,
                 };
-                let enabled = entry.enabled && busy_reason.is_none();
-                let reason = busy_reason.unwrap_or(entry.reason);
+                let enabled = entry.enabled && blocked_reason.is_none();
+                let reason = blocked_reason.unwrap_or(entry.reason);
                 json!({
                     "id": entry.descriptor.id,
                     "label": entry.descriptor.label,
@@ -11734,7 +11871,7 @@ impl TunerApp {
             "authentication": "token in the local endpoint manifest",
             "endpoint": self.ui_ipc.as_ref().map(ui_ipc::UiIpcServer::public_summary),
             "actions": [
-                "ping", "capabilities", "state", "debug_report", "dispatch", "agent_task", "read_bin_bytes",
+                "ping", "capabilities", "state", "debug_report", "dispatch", "agent_task", "read_bin_bytes", "live_telemetry",
                 "open_bin", "open_xdf", "save_as", "open_table", "select_cells",
                 "open_parameter", "focus_parameter", "set_parameter_value",
                 "set_parameter_raw", "focus_table", "close_table", "set_filter", "set_search_query",
@@ -12137,7 +12274,7 @@ impl TunerApp {
             return Err(self.workspace.report_error(entry.reason));
         }
         if let CommandTarget::Builtin(command) = &entry.descriptor.target {
-            if let Some(reason) = self.operation_block_reason(*command) {
+            if let Some(reason) = self.command_block_reason(*command) {
                 return Err(self.workspace.report_error(reason));
             }
         }
@@ -12204,18 +12341,140 @@ impl TunerApp {
             .unwrap_or(2)
     }
 
-    fn copy_cells(
-        &mut self,
+    fn active_table_compare_mode(&self) -> CompareValueMode {
+        let Some(table) = self
+            .active_table_key
+            .as_deref()
+            .and_then(|key| self.open_tables.iter().find(|table| table.key == key))
+        else {
+            return CompareValueMode::Destination;
+        };
+        effective_table_compare_mode(
+            self.compare.source_bin.is_some(),
+            self.compare.selected_semantic_id.as_deref(),
+            &table.semantic_id,
+            self.compare.mode,
+        )
+    }
+
+    fn compare_source_copy_block_reason(&self) -> Option<&'static str> {
+        let destination_xdf = self.workspace.xdf.as_ref()?;
+        self.compare
+            .source_bin
+            .as_ref()
+            .and_then(|_| self.compare.source_xdf.as_ref())
+            .filter(|source_xdf| source_xdf.exact_sha256 != destination_xdf.exact_sha256)
+            .map(|_| "Copying from Compare BIN requires the same exact XDF as the destination.")
+    }
+
+    fn table_action_block_reason(&self, command: BuiltinCommand) -> Option<&'static str> {
+        let mode = self.active_table_compare_mode();
+        match command {
+            BuiltinCommand::PasteCells
+            | BuiltinCommand::ApplyCell
+            | BuiltinCommand::FillCells
+            | BuiltinCommand::ZeroCells
+            | BuiltinCommand::AddCells
+            | BuiltinCommand::MultiplyCells
+            | BuiltinCommand::ClampCells
+                if mode != CompareValueMode::Destination =>
+            {
+                Some("Switch to Destination before editing or pasting cells.")
+            }
+            BuiltinCommand::CopyCells
+            | BuiltinCommand::CopyCellsEngineering
+            | BuiltinCommand::CopyCellsRaw
+                if mode == CompareValueMode::Source =>
+            {
+                self.compare_source_copy_block_reason()
+            }
+            BuiltinCommand::CopyCells
+            | BuiltinCommand::CopyCellsEngineering
+            | BuiltinCommand::CopyCellsRaw
+                if matches!(
+                    mode,
+                    CompareValueMode::AbsoluteDelta | CompareValueMode::PercentDelta
+                ) =>
+            {
+                Some("Select Destination or Compare BIN before copying table values.")
+            }
+            _ => None,
+        }
+    }
+
+    fn command_block_reason(&self, command: BuiltinCommand) -> Option<String> {
+        self.operation_block_reason(command)
+            .or_else(|| self.table_action_block_reason(command).map(str::to_owned))
+    }
+
+    fn compare_source_copy_text(
+        &self,
         display: TableDisplay,
-        context: Option<&egui::Context>,
-    ) -> Result<(), WorkspaceError> {
-        let decimal_places = self.active_table_decimal_places();
-        let count = self
+        decimal_places: u8,
+        selection: CellSelection,
+    ) -> Result<String, WorkspaceError> {
+        let destination_xdf = self
             .workspace
-            .selected_cell_range()
-            .map(CellSelection::cell_count)
-            .unwrap_or_default();
-        let result = self.workspace.copy_selected_cells(display, decimal_places);
+            .xdf
+            .as_ref()
+            .ok_or_else(|| WorkspaceError::new("Open an XDF before copying table values."))?;
+        let source_xdf = self.compare.source_xdf.as_ref().unwrap_or(destination_xdf);
+        if source_xdf.exact_sha256 != destination_xdf.exact_sha256 {
+            return Err(WorkspaceError::new(
+                "Copying from Compare BIN requires the same exact XDF as the destination.",
+            ));
+        }
+        let source_bin =
+            self.compare.source_bin.as_ref().ok_or_else(|| {
+                WorkspaceError::new("Open a Compare BIN before copying its values.")
+            })?;
+        let semantic_id = self
+            .active_table_key
+            .as_deref()
+            .and_then(|key| self.open_tables.iter().find(|table| table.key == key))
+            .map(|table| table.semantic_id.as_str())
+            .ok_or_else(|| WorkspaceError::new("Activate a table before copying cells."))?;
+        let parameter = source_xdf.parameter(semantic_id).ok_or_else(|| {
+            WorkspaceError::new("The selected table is not defined in the Compare XDF.")
+        })?;
+        let dimensions = parameter.layout.dimensions;
+        let (top, left, bottom, right) = selection.bounds();
+        if bottom >= dimensions.rows || right >= dimensions.columns {
+            return Err(WorkspaceError::new(
+                "The selected cell range is outside the Compare BIN table.",
+            ));
+        }
+
+        let mut rows = Vec::with_capacity(bottom - top + 1);
+        for row in top..=bottom {
+            let mut values = Vec::with_capacity(right - left + 1);
+            for column in left..=right {
+                let raw = parameter
+                    .read_raw_cell(source_bin, row, column)
+                    .map_err(|error| WorkspaceError::new(error.to_string()))?;
+                let text = match display {
+                    TableDisplay::Engineering => parameter
+                        .read_engineering_cell(source_bin, row, column)
+                        .ok()
+                        .filter(|value| value.is_finite())
+                        .map(|value| format_f64_with_precision(value, decimal_places))
+                        .unwrap_or_else(|| raw_value_text(raw)),
+                    TableDisplay::Raw => raw_value_text(raw),
+                };
+                values.push(text);
+            }
+            rows.push(values.join("\t"));
+        }
+        Ok(rows.join("\n"))
+    }
+
+    fn finish_copy_cells(
+        &mut self,
+        result: Result<String, WorkspaceError>,
+        count: usize,
+        context: Option<&egui::Context>,
+        from_compare: bool,
+    ) -> Result<(), WorkspaceError> {
         match result {
             Ok(text) => {
                 if let Some(context) = context {
@@ -12223,9 +12482,14 @@ impl TunerApp {
                 } else {
                     self.pending_clipboard_text = Some(text);
                 }
+                let source = if from_compare {
+                    " from Compare BIN"
+                } else {
+                    ""
+                };
                 self.workspace.status = StatusMessage {
                     level: StatusLevel::Success,
-                    text: format!("Copied {count} cells to the clipboard."),
+                    text: format!("Copied {count} cells{source} to the clipboard."),
                 };
                 Ok(())
             }
@@ -12239,7 +12503,79 @@ impl TunerApp {
         }
     }
 
+    fn copy_all_compare_cells(
+        &mut self,
+        display: TableDisplay,
+        context: Option<&egui::Context>,
+    ) -> Result<(), WorkspaceError> {
+        let semantic_id = self
+            .active_table_key
+            .as_deref()
+            .and_then(|key| self.open_tables.iter().find(|table| table.key == key))
+            .map(|table| table.semantic_id.clone())
+            .ok_or_else(|| WorkspaceError::new("Activate a table before copying cells."))?;
+        let dimensions = self
+            .workspace
+            .xdf
+            .as_ref()
+            .and_then(|xdf| xdf.parameter(&semantic_id))
+            .map(|parameter| parameter.layout.dimensions)
+            .ok_or_else(|| WorkspaceError::new("The selected table is no longer available."))?;
+        if dimensions.rows == 0 || dimensions.columns == 0 {
+            return Err(self
+                .workspace
+                .report_error("The selected table has no cells to copy."));
+        }
+        let selection = CellSelection::new(
+            (0, 0),
+            (
+                dimensions.rows.saturating_sub(1),
+                dimensions.columns.saturating_sub(1),
+            ),
+        );
+        let result =
+            self.compare_source_copy_text(display, self.active_table_decimal_places(), selection);
+        self.finish_copy_cells(result, selection.cell_count(), context, true)
+    }
+
+    fn copy_cells(
+        &mut self,
+        display: TableDisplay,
+        context: Option<&egui::Context>,
+    ) -> Result<(), WorkspaceError> {
+        let decimal_places = self.active_table_decimal_places();
+        let selection = self.workspace.selected_cell_range();
+        let count = selection.map(CellSelection::cell_count).unwrap_or_default();
+        let compare_mode = self.active_table_compare_mode();
+        let result = match compare_mode {
+            CompareValueMode::Destination => {
+                self.workspace.copy_selected_cells(display, decimal_places)
+            }
+            CompareValueMode::Source => selection
+                .ok_or_else(|| WorkspaceError::new("Select one or more cells before copying."))
+                .and_then(|selection| {
+                    self.compare_source_copy_text(display, decimal_places, selection)
+                }),
+            CompareValueMode::AbsoluteDelta | CompareValueMode::PercentDelta => {
+                Err(WorkspaceError::new(
+                    "Select Destination or Compare BIN before copying table values.",
+                ))
+            }
+        };
+        self.finish_copy_cells(
+            result,
+            count,
+            context,
+            compare_mode == CompareValueMode::Source,
+        )
+    }
+
     fn request_grid_paste(&mut self) -> Result<(), WorkspaceError> {
+        if self.active_table_compare_mode() != CompareValueMode::Destination {
+            return Err(self
+                .workspace
+                .report_error("Switch to Destination before editing or pasting cells."));
+        }
         let key = self.active_table_key.clone().ok_or_else(|| {
             self.workspace
                 .report_error("Activate a table before pasting cells.")
@@ -12482,6 +12818,10 @@ impl TunerApp {
             BuiltinCommand::DebugReport => {
                 self.debug_report_open = true;
                 self.mark_tool_window_open(WindowId::DebugReport);
+                Ok(())
+            }
+            BuiltinCommand::LiveEcu => {
+                self.live_ecu.open = true;
                 Ok(())
             }
             BuiltinCommand::LayoutStandard => {
@@ -13481,11 +13821,11 @@ impl TunerApp {
         let _ = writeln!(&mut report, "registered_commands: {}", entries.len());
         for entry in entries {
             let shortcut = self.shortcut_for(&entry.descriptor).unwrap_or("none");
-            let busy_reason = match &entry.descriptor.target {
-                CommandTarget::Builtin(command) => self.operation_block_reason(*command),
+            let blocked_reason = match &entry.descriptor.target {
+                CommandTarget::Builtin(command) => self.command_block_reason(*command),
                 CommandTarget::Extension { .. } => None,
             };
-            let enabled = entry.enabled && busy_reason.is_none();
+            let enabled = entry.enabled && blocked_reason.is_none();
             let _ = writeln!(
                 &mut report,
                 "  - {} [{}] enabled={} shortcut={} — {}",
@@ -13493,7 +13833,7 @@ impl TunerApp {
                 entry.descriptor.category,
                 enabled,
                 shortcut,
-                busy_reason.as_deref().unwrap_or(&entry.reason)
+                blocked_reason.as_deref().unwrap_or(&entry.reason)
             );
         }
         report
@@ -14030,7 +14370,7 @@ impl TunerApp {
             .filter_map(|entry| {
                 let id = entry.descriptor.id.clone();
                 let blocked = match &entry.descriptor.target {
-                    CommandTarget::Builtin(command) => self.operation_block_reason(*command),
+                    CommandTarget::Builtin(command) => self.command_block_reason(*command),
                     CommandTarget::Extension { .. } => None,
                 };
                 self.shortcut_for(&entry.descriptor)
@@ -14120,7 +14460,7 @@ impl TunerApp {
         };
         let shortcut = self.shortcut_for(&entry.descriptor).unwrap_or_default();
         let blocked_reason = match &entry.descriptor.target {
-            CommandTarget::Builtin(command) => self.operation_block_reason(*command),
+            CommandTarget::Builtin(command) => self.command_block_reason(*command),
             CommandTarget::Extension { .. } => None,
         };
         let enabled = entry.enabled && blocked_reason.is_none();
@@ -14258,42 +14598,92 @@ impl TunerApp {
     }
 
     fn show_cells_menu(&mut self, ui: &mut egui::Ui) {
+        let mode = self.active_table_compare_mode();
+        self.show_cells_menu_for_mode(ui, mode);
+    }
+
+    fn show_table_cell_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        key: &str,
+        opening_cell: Option<(usize, usize)>,
+        mode: CompareValueMode,
+    ) {
+        if let Some((row, column)) = opening_cell {
+            // The menu's command guards read the active table and selection.
+            if self.active_table_key.as_deref() != Some(key) {
+                self.focus_table(key);
+            }
+            if !self
+                .workspace
+                .selected_cell_range()
+                .is_some_and(|selection| selection.contains(row, column))
+            {
+                let _ = self.workspace.select_cell(row, column);
+            }
+        }
+        self.show_cells_menu_for_mode(ui, mode);
+    }
+
+    fn show_cells_menu_for_mode(&mut self, ui: &mut egui::Ui, mode: CompareValueMode) {
         let selection_count = self
             .workspace
             .selected_cell_range()
             .map(CellSelection::cell_count)
             .unwrap_or_default();
         ui.label(format!("{selection_count} selected"));
-        self.command_button(ui, "edit.copy-cells");
-        self.command_button(ui, "edit.copy-cells-engineering");
-        self.command_button(ui, "edit.copy-cells-raw");
-        self.command_button(ui, "edit.paste-cells");
+        let copy_enabled = mode == CompareValueMode::Destination
+            || (mode == CompareValueMode::Source
+                && self.compare_source_copy_block_reason().is_none());
+        ui.add_enabled_ui(copy_enabled, |ui| {
+            self.command_button(ui, "edit.copy-cells");
+            self.command_button(ui, "edit.copy-cells-engineering");
+            self.command_button(ui, "edit.copy-cells-raw");
+        });
         self.command_button(ui, "edit.select-all-cells");
-        ui.separator();
-        ui.label("Engineering transforms");
-        ui.horizontal(|ui| {
-            ui.label("Value:");
-            let value = ui.add(
-                egui::TextEdit::singleline(&mut self.workspace.edit_text)
-                    .desired_width(100.0)
-                    .hint_text("number"),
-            );
-            self.show_school_help(ui, &value, school_help::SchoolHelpId::CellTransformInput);
+        if mode != CompareValueMode::Destination {
+            ui.small("Read-only comparison. Switch to Destination to edit or paste.");
+        }
+        ui.add_enabled_ui(mode == CompareValueMode::Destination, |ui| {
+            ui.separator();
+            ui.label("Engineering transforms");
+            ui.horizontal(|ui| {
+                ui.label("Value:");
+                let value = ui.add(
+                    egui::TextEdit::singleline(&mut self.workspace.edit_text)
+                        .desired_width(100.0)
+                        .hint_text("number"),
+                );
+                self.show_school_help(ui, &value, school_help::SchoolHelpId::CellTransformInput);
+            });
+            self.command_button(ui, "edit.paste-cells");
+            self.command_button(ui, "edit.fill-cells");
+            self.command_button(ui, "edit.zero-cells");
+            self.command_button(ui, "edit.add-cells");
+            self.command_button(ui, "edit.multiply-cells");
+            ui.horizontal(|ui| {
+                ui.label("Clamp:");
+                let clamp = ui.add(
+                    egui::TextEdit::singleline(&mut self.cell_clamp_text)
+                        .desired_width(100.0)
+                        .hint_text("min, max"),
+                );
+                self.show_school_help(ui, &clamp, school_help::SchoolHelpId::CellClampRange);
+            });
+            self.command_button(ui, "edit.clamp-cells");
         });
-        self.command_button(ui, "edit.fill-cells");
-        self.command_button(ui, "edit.zero-cells");
-        self.command_button(ui, "edit.add-cells");
-        self.command_button(ui, "edit.multiply-cells");
-        ui.horizontal(|ui| {
-            ui.label("Clamp:");
-            let clamp = ui.add(
-                egui::TextEdit::singleline(&mut self.cell_clamp_text)
-                    .desired_width(100.0)
-                    .hint_text("min, max"),
-            );
-            self.show_school_help(ui, &clamp, school_help::SchoolHelpId::CellClampRange);
-        });
-        self.command_button(ui, "edit.clamp-cells");
+        if mode == CompareValueMode::Destination && selection_count == 1 {
+            if let (Some(id), Some(cell)) = (
+                self.workspace.selected_semantic_id.as_deref(),
+                self.workspace.selected_cell_range(),
+            ) {
+                if ui.button("Review live edit…").clicked() {
+                    self.live_ecu
+                        .select_live_cell(id, cell.focus.0, cell.focus.1);
+                    ui.close();
+                }
+            }
+        }
         if let Some(semantic_id) = self.workspace.selected_semantic_id.clone() {
             ui.separator();
             let edit_xdf = ui.button("Edit XDF definition…");
@@ -14402,6 +14792,7 @@ impl TunerApp {
                 ui.menu_button("Tools", |ui| {
                     self.command_button(ui, "view.hex-editor");
                     self.command_button(ui, "view.map-finder");
+                    self.command_button(ui, "tools.live-ecu");
                     self.command_button(ui, "tools.xdf-maker-editor");
                     self.command_button(ui, "view.keyboard-settings");
                     self.command_button(ui, "view.command-palette");
@@ -16520,6 +16911,7 @@ impl TunerApp {
                 })
         };
         let mut window_open = true;
+        let mut minimize_requested = false;
         let mut cell_clicked = None;
         let mut axis_clicked = None;
         let mut hovered_cell = None;
@@ -16533,7 +16925,7 @@ impl TunerApp {
         let mut undo_requested = false;
         let mut redo_requested = false;
         let mut compare_mode_request = None;
-        let mut context_menu_cell = None;
+        let mut cell_context_clicked = false;
         let mut zoom_percent = table.memory.zoom_percent.clamp(50, 200);
         let mut decimal_places = table.memory.decimal_places.clamp(0, 8);
         let mut coloring = table.memory.coloring.clone();
@@ -16567,33 +16959,47 @@ impl TunerApp {
                     .as_deref()
                     .and_then(|views| table_value_range(views, self.preferences.table_display))
             });
+        let compare_bin_view = compare_mode == CompareValueMode::Source;
+        let title = if compare_bin_view {
+            format!(
+                "{} · {} (Compare BIN)",
+                table.category,
+                summary_label(&summary)
+            )
+        } else {
+            format!("{} · {}", table.category, summary_label(&summary))
+        };
+        let title = egui::RichText::new(title)
+            .size(scale.body_font_size * 1.2)
+            .strong();
+        let title = if compare_bin_view {
+            title.color(compare_bin_accent())
+        } else {
+            title
+        };
         let frame_style = context.global_style();
         let table_frame = egui::Frame::window(frame_style.as_ref()).inner_margin(scale_margin(
             frame_style.spacing.window_margin,
             scale.factor,
         ));
-        let mut window = egui::Window::new(
-            egui::RichText::new(format!("{} · {}", table.category, summary_label(&summary)))
-                .size(scale.body_font_size * 1.2)
-                .strong(),
-        )
-        .id(window_id)
-        .order(self.dock_window_order(&WindowId::Table(key.to_string())))
-        .resizable(true)
-        .movable(true)
-        .drag_area(egui::WindowDrag::TitleBar)
-        .collapsible(false)
-        .constrain_to(canvas_rect)
-        .max_size(canvas_rect.size())
-        .resize(|resize| resize.with_stroke(true))
-        .scroll([true, true])
-        .default_pos(egui::pos2(table.memory.x as f32, table.memory.y as f32))
-        .default_size(egui::vec2(
-            table.memory.width as f32,
-            table.memory.height as f32,
-        ))
-        .frame(table_frame)
-        .open(&mut window_open);
+        let mut window = egui::Window::new(title)
+            .id(window_id)
+            .order(self.dock_window_order(&WindowId::Table(key.to_string())))
+            .resizable(true)
+            .movable(true)
+            .drag_area(egui::WindowDrag::TitleBar)
+            .collapsible(false)
+            .constrain_to(canvas_rect)
+            .max_size(canvas_rect.size())
+            .resize(|resize| resize.with_stroke(true))
+            .scroll([true, true])
+            .default_pos(egui::pos2(table.memory.x as f32, table.memory.y as f32))
+            .default_size(egui::vec2(
+                table.memory.width as f32,
+                table.memory.height as f32,
+            ))
+            .frame(table_frame)
+            .open(&mut window_open);
         if table.geometry_request {
             window = window
                 // Override egui's retained pivot when this window ID is reused by a workspace.
@@ -16614,6 +17020,7 @@ impl TunerApp {
                 scale_table_style(ui.style_mut(), scale);
                 let button_size = [28.0 * scale.factor, 22.0 * scale.factor];
                 let reset_button_size = [48.0 * scale.factor, 22.0 * scale.factor];
+                let control_row_height = (28.0 * scale.factor).max(ui.spacing().interact_size.y);
                 ui.horizontal_wrapped(|ui| {
                     ui.small(format!(
                         "{} × {} · {} elements · {} B",
@@ -16622,8 +17029,20 @@ impl TunerApp {
                         parameter.layout.element_count().unwrap_or_default(),
                         parameter.layout.range.len()
                     ));
+                    let minimize = ui.add_sized(
+                        [42.0 * scale.factor, 22.0 * scale.factor],
+                        egui::Button::new("Min"),
+                    );
+                    minimize
+                        .clone()
+                        .on_hover_text("Minimize this table to the bottom dock");
+                    if minimize.clicked() {
+                        minimize_requested = true;
+                    }
                     if active {
-                        let cells = ui.menu_button("Cells", |ui| self.show_cells_menu(ui));
+                        let cells = ui.menu_button("Cells", |ui| {
+                            self.show_cells_menu_for_mode(ui, compare_mode)
+                        });
                         self.show_school_help(
                             ui,
                             &cells.response,
@@ -16635,11 +17054,18 @@ impl TunerApp {
                         ui.small("View");
                         for (mode, label) in [
                             (CompareValueMode::Destination, "Destination"),
-                            (CompareValueMode::Source, "Compare"),
+                            (CompareValueMode::Source, "Compare BIN"),
                             (CompareValueMode::AbsoluteDelta, "Δ"),
                             (CompareValueMode::PercentDelta, "%Δ"),
                         ] {
-                            let response = ui.selectable_label(compare_mode == mode, label);
+                            let response = if compare_bin_view && mode == CompareValueMode::Source {
+                                ui.add(
+                                    egui::Button::selectable(true, label)
+                                        .fill(compare_bin_accent()),
+                                )
+                            } else {
+                                ui.selectable_label(compare_mode == mode, label)
+                            };
                             self.show_school_help(
                                 ui,
                                 &response,
@@ -16743,189 +17169,250 @@ impl TunerApp {
                         }
                     }
                 });
-                if active {
-                    if parameter.kind == ParameterKind::Table {
-                        let (target_text, target_editable) =
-                            table_editor_target(&self.workspace, &parameter, decimal_places);
-                        if compare_mode == CompareValueMode::Destination {
+                if parameter.kind == ParameterKind::Table {
+                    let (target_text, target_editable) =
+                        table_editor_target(&self.workspace, &parameter, decimal_places);
+                    table_control_row(ui, control_row_height, |row| {
+                        if !active {
+                            row.add(egui::Label::new("Activate this table to edit.").truncate());
+                        } else if compare_mode == CompareValueMode::Destination {
                             let editing_enabled = !self.operations.is_busy() && target_editable;
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(target_text);
-                                ui.label("Engineering value:");
-                                let response = ui.add_enabled(
-                                    editing_enabled,
-                                    egui::TextEdit::singleline(&mut self.workspace.edit_text)
-                                        .id(egui::Id::new((
-                                            "table-engineering-input",
-                                            project_scope.as_str(),
-                                            key,
-                                        )))
-                                        .desired_width(180.0 * scale.factor)
-                                        .hint_text("enter value"),
-                                );
-                                self.show_school_help(
-                                    ui,
-                                    &response,
-                                    school_help::SchoolHelpId::EngineeringValue,
-                                );
-                                let enter = response.lost_focus()
-                                    && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                                let apply_button =
-                                    ui.add_enabled(editing_enabled, egui::Button::new("Apply"));
-                                self.show_school_help(
-                                    ui,
-                                    &apply_button,
-                                    school_help::SchoolHelpId::ApplyValue,
-                                );
-                                let apply = apply_button.clicked();
-                                if (enter || apply)
-                                    && editing_enabled
-                                    && !self.workspace.edit_text.trim().is_empty()
-                                {
-                                    apply_requested = true;
-                                }
-                            });
-                            ui.horizontal_wrapped(|ui| {
-                                if quick_action_button_with_help(
-                                    ui,
-                                    "C",
-                                    "Copy selected cells",
-                                    self.workspace.selected_cell_range().is_some(),
-                                    egui::Color32::from_rgb(38, 91, 132),
-                                    self.preferences.school_me_mode,
-                                    school_help::SchoolHelpId::TableQuickAction,
-                                ) {
-                                    copy_selection_requested = true;
-                                }
-                                if quick_action_button_with_help(
-                                    ui,
-                                    "P",
-                                    "Paste into selected cells",
-                                    !self.operations.is_busy()
-                                        && self.workspace.selected_cell_range().is_some(),
-                                    egui::Color32::from_rgb(42, 111, 78),
-                                    self.preferences.school_me_mode,
-                                    school_help::SchoolHelpId::TableQuickAction,
-                                ) {
-                                    paste_selection_requested = true;
-                                }
-                                if quick_action_button_with_help(
-                                    ui,
-                                    "Ca",
-                                    "Copy all cells",
-                                    true,
-                                    egui::Color32::from_rgb(38, 91, 132),
-                                    self.preferences.school_me_mode,
-                                    school_help::SchoolHelpId::TableQuickAction,
-                                ) {
-                                    copy_all_requested = true;
-                                }
-                                if quick_action_button_with_help(
-                                    ui,
-                                    "Pa",
-                                    "Paste all cells",
-                                    !self.operations.is_busy(),
-                                    egui::Color32::from_rgb(42, 111, 78),
-                                    self.preferences.school_me_mode,
-                                    school_help::SchoolHelpId::TableQuickAction,
-                                ) {
-                                    paste_all_requested = true;
-                                }
-                                let can_undo = self
-                                    .workspace
-                                    .bin
-                                    .as_ref()
-                                    .is_some_and(|bin| bin.undo_depth() > 0);
-                                let can_redo = self
-                                    .workspace
-                                    .bin
-                                    .as_ref()
-                                    .is_some_and(|bin| bin.redo_depth() > 0);
-                                if quick_action_button_with_help(
-                                    ui,
-                                    "U",
-                                    "Undo last recorded action",
-                                    can_undo,
-                                    egui::Color32::from_rgb(111, 77, 42),
-                                    self.preferences.school_me_mode,
-                                    school_help::SchoolHelpId::TableQuickAction,
-                                ) {
-                                    undo_requested = true;
-                                }
-                                if quick_action_button_with_help(
-                                    ui,
-                                    "R",
-                                    "Redo last undone action",
-                                    can_redo,
-                                    egui::Color32::from_rgb(76, 71, 132),
-                                    self.preferences.school_me_mode,
-                                    school_help::SchoolHelpId::TableQuickAction,
-                                ) {
-                                    redo_requested = true;
-                                }
-                                if quick_action_button_with_help(
-                                    ui,
-                                    "H",
-                                    "Recorded action history",
-                                    true,
-                                    egui::Color32::from_rgb(82, 82, 92),
-                                    self.preferences.school_me_mode,
-                                    school_help::SchoolHelpId::TableQuickAction,
-                                ) {
-                                    let _ = self.open_action_history_for_active_table();
-                                }
-                            });
+                            row.add(egui::Label::new(target_text).truncate());
+                            row.add(egui::Label::new("Engineering value:").truncate());
+                            let response = row.add_enabled(
+                                editing_enabled,
+                                egui::TextEdit::singleline(&mut self.workspace.edit_text)
+                                    .id(egui::Id::new((
+                                        "table-engineering-input",
+                                        project_scope.as_str(),
+                                        key,
+                                    )))
+                                    .desired_width(180.0 * scale.factor)
+                                    .hint_text("enter value"),
+                            );
+                            self.show_school_help(
+                                row,
+                                &response,
+                                school_help::SchoolHelpId::EngineeringValue,
+                            );
+                            let enter = response.lost_focus()
+                                && row.input(|input| input.key_pressed(egui::Key::Enter));
+                            let apply_button =
+                                row.add_enabled(editing_enabled, egui::Button::new("Apply"));
+                            self.show_school_help(
+                                row,
+                                &apply_button,
+                                school_help::SchoolHelpId::ApplyValue,
+                            );
+                            if (enter || apply_button.clicked())
+                                && editing_enabled
+                                && !self.workspace.edit_text.trim().is_empty()
+                            {
+                                apply_requested = true;
+                            }
                         } else {
-                            ui.horizontal(|ui| {
-                                ui.label(format!(
+                            row.add(
+                                egui::Label::new(format!(
                                     "{} view (read-only)",
                                     compare_mode_label(compare_mode)
-                                ));
-                                let (row, column) = self.workspace.selected_cell;
-                                let value = compare_map
-                                    .as_ref()
-                                    .and_then(|map| map.value(row, column, compare_mode));
-                                ui.monospace(
-                                    value
-                                        .map(|value| {
-                                            format_f64_with_precision(value, decimal_places)
-                                        })
-                                        .unwrap_or_else(|| "unavailable".to_string()),
-                                );
-                                if compare_map.is_none() {
-                                    ui.small("Building comparison…");
-                                }
+                                ))
+                                .truncate(),
+                            );
+                            let (selected_row, selected_column) = self.workspace.selected_cell;
+                            let value = compare_map.as_ref().and_then(|map| {
+                                map.value(selected_row, selected_column, compare_mode)
                             });
-                        }
-                    } else if compare_mode != CompareValueMode::Destination {
-                        ui.horizontal(|ui| {
-                            ui.label(format!(
-                                "{} view (read-only)",
-                                compare_mode_label(compare_mode)
-                            ));
-                            let value = compare_map
-                                .as_ref()
-                                .and_then(|map| map.value(0, 0, compare_mode));
-                            ui.monospace(
+                            row.monospace(
                                 value
                                     .map(|value| format_f64_with_precision(value, decimal_places))
                                     .unwrap_or_else(|| "unavailable".to_string()),
                             );
                             if compare_map.is_none() {
-                                ui.small("Building comparison…");
+                                row.add(egui::Label::new("Building comparison…").truncate());
                             }
-                        });
-                    } else {
-                        self.show_parameter_editor(
-                            ui,
-                            key,
-                            &parameter,
-                            scale,
-                            decimal_places,
-                            &mut apply_requested,
-                            &mut raw_apply_requested,
+                        }
+                    });
+                    table_control_row(ui, control_row_height, |row| {
+                        if !active {
+                            return;
+                        }
+                        if compare_mode == CompareValueMode::Destination {
+                            if quick_action_button_with_help(
+                                row,
+                                "C",
+                                "Copy selected cells",
+                                self.workspace.selected_cell_range().is_some(),
+                                egui::Color32::from_rgb(38, 91, 132),
+                                self.preferences.school_me_mode,
+                                school_help::SchoolHelpId::TableQuickAction,
+                            ) {
+                                copy_selection_requested = true;
+                            }
+                            if quick_action_button_with_help(
+                                row,
+                                "P",
+                                "Paste into selected cells",
+                                !self.operations.is_busy()
+                                    && self.workspace.selected_cell_range().is_some(),
+                                egui::Color32::from_rgb(42, 111, 78),
+                                self.preferences.school_me_mode,
+                                school_help::SchoolHelpId::TableQuickAction,
+                            ) {
+                                paste_selection_requested = true;
+                            }
+                            if quick_action_button_with_help(
+                                row,
+                                "Ca",
+                                "Copy all cells",
+                                true,
+                                egui::Color32::from_rgb(38, 91, 132),
+                                self.preferences.school_me_mode,
+                                school_help::SchoolHelpId::TableQuickAction,
+                            ) {
+                                copy_all_requested = true;
+                            }
+                            if quick_action_button_with_help(
+                                row,
+                                "Pa",
+                                "Paste all cells",
+                                !self.operations.is_busy(),
+                                egui::Color32::from_rgb(42, 111, 78),
+                                self.preferences.school_me_mode,
+                                school_help::SchoolHelpId::TableQuickAction,
+                            ) {
+                                paste_all_requested = true;
+                            }
+                            let can_undo = self
+                                .workspace
+                                .bin
+                                .as_ref()
+                                .is_some_and(|bin| bin.undo_depth() > 0);
+                            let can_redo = self
+                                .workspace
+                                .bin
+                                .as_ref()
+                                .is_some_and(|bin| bin.redo_depth() > 0);
+                            if quick_action_button_with_help(
+                                row,
+                                "U",
+                                "Undo last recorded action",
+                                can_undo,
+                                egui::Color32::from_rgb(111, 77, 42),
+                                self.preferences.school_me_mode,
+                                school_help::SchoolHelpId::TableQuickAction,
+                            ) {
+                                undo_requested = true;
+                            }
+                            if quick_action_button_with_help(
+                                row,
+                                "R",
+                                "Redo last undone action",
+                                can_redo,
+                                egui::Color32::from_rgb(76, 71, 132),
+                                self.preferences.school_me_mode,
+                                school_help::SchoolHelpId::TableQuickAction,
+                            ) {
+                                redo_requested = true;
+                            }
+                            if quick_action_button_with_help(
+                                row,
+                                "H",
+                                "Recorded action history",
+                                true,
+                                egui::Color32::from_rgb(82, 82, 92),
+                                self.preferences.school_me_mode,
+                                school_help::SchoolHelpId::TableQuickAction,
+                            ) {
+                                let _ = self.open_action_history_for_active_table();
+                            }
+                        } else {
+                            let source_copy_enabled = compare_bin_view
+                                && self.compare_source_copy_block_reason().is_none();
+                            let copy_reason = if compare_bin_view {
+                                self.compare_source_copy_block_reason()
+                                    .unwrap_or("Copy selected cells from Compare BIN")
+                            } else {
+                                "Switch to Compare BIN to copy table values"
+                            };
+                            if quick_action_button_with_help(
+                                row,
+                                "C",
+                                copy_reason,
+                                source_copy_enabled
+                                    && self.workspace.selected_cell_range().is_some(),
+                                egui::Color32::from_rgb(38, 91, 132),
+                                self.preferences.school_me_mode,
+                                school_help::SchoolHelpId::TableQuickAction,
+                            ) {
+                                copy_selection_requested = true;
+                            }
+                            if quick_action_button_with_help(
+                                row,
+                                "P",
+                                "Switch to Destination before pasting",
+                                false,
+                                egui::Color32::from_rgb(42, 111, 78),
+                                self.preferences.school_me_mode,
+                                school_help::SchoolHelpId::TableQuickAction,
+                            ) {
+                                paste_selection_requested = true;
+                            }
+                            if quick_action_button_with_help(
+                                row,
+                                "Ca",
+                                if compare_bin_view {
+                                    "Copy all cells from Compare BIN"
+                                } else {
+                                    "Switch to Compare BIN to copy the full map"
+                                },
+                                source_copy_enabled,
+                                egui::Color32::from_rgb(38, 91, 132),
+                                self.preferences.school_me_mode,
+                                school_help::SchoolHelpId::TableQuickAction,
+                            ) {
+                                copy_all_requested = true;
+                            }
+                            if quick_action_button_with_help(
+                                row,
+                                "Pa",
+                                "Switch to Destination before pasting",
+                                false,
+                                egui::Color32::from_rgb(42, 111, 78),
+                                self.preferences.school_me_mode,
+                                school_help::SchoolHelpId::TableQuickAction,
+                            ) {
+                                paste_all_requested = true;
+                            }
+                        }
+                    });
+                } else if active && compare_mode != CompareValueMode::Destination {
+                    ui.horizontal(|ui| {
+                        ui.label(format!(
+                            "{} view (read-only)",
+                            compare_mode_label(compare_mode)
+                        ));
+                        let value = compare_map
+                            .as_ref()
+                            .and_then(|map| map.value(0, 0, compare_mode));
+                        ui.monospace(
+                            value
+                                .map(|value| format_f64_with_precision(value, decimal_places))
+                                .unwrap_or_else(|| "unavailable".to_string()),
                         );
-                    }
+                        if compare_map.is_none() {
+                            ui.small("Building comparison…");
+                        }
+                    });
+                } else if active {
+                    self.show_parameter_editor(
+                        ui,
+                        key,
+                        &parameter,
+                        scale,
+                        decimal_places,
+                        &mut apply_requested,
+                        &mut raw_apply_requested,
+                    );
                 } else {
                     ui.small("Activate this table to edit it.");
                 }
@@ -17188,6 +17675,11 @@ impl TunerApp {
                                                     1.5,
                                                     ui.visuals().selection.stroke.color,
                                                 ));
+                                            } else if compare_bin_view {
+                                                button = button.stroke(egui::Stroke::new(
+                                                    1.0,
+                                                    compare_bin_accent(),
+                                                ));
                                             }
                                             let mut response = ui.add_sized(
                                                 [scale.cell_width, scale.cell_height],
@@ -17211,10 +17703,16 @@ impl TunerApp {
                                             if response.clicked() {
                                                 cell_clicked = Some((row, column));
                                             }
-                                            if response.secondary_clicked() {
-                                                context_menu_cell = Some((row, column));
-                                            }
-                                            response.context_menu(|ui| self.show_cells_menu(ui));
+                                            let opening = response.secondary_clicked();
+                                            cell_context_clicked |= opening;
+                                            response.context_menu(|ui| {
+                                                self.show_table_cell_menu(
+                                                    ui,
+                                                    key,
+                                                    opening.then_some((row, column)),
+                                                    compare_mode,
+                                                )
+                                            });
                                         }
                                         ui.end_row();
                                     }
@@ -17296,7 +17794,10 @@ impl TunerApp {
         let select_all_requested = keyboard_target && command && key_a;
         let grid_paste_target = self.pending_grid_paste_table.as_deref() == Some(key);
         let copy_requested = keyboard_target && (copy_event || (command && key_c));
-        let paste_requested = (keyboard_target || (active && grid_paste_target))
+        let paste_view_allowed = compare_mode == CompareValueMode::Destination
+            && !compare_mode_request.is_some_and(|mode| mode != CompareValueMode::Destination);
+        let paste_requested = (paste_view_allowed
+            && (keyboard_target || (active && grid_paste_target)))
             .then_some(paste_text)
             .flatten();
 
@@ -17347,7 +17848,7 @@ impl TunerApp {
             || axis_clicked.is_some()
             || cell_clicked.is_some()
             || drag_selection.is_some()
-            || context_menu_cell.is_some();
+            || cell_context_clicked;
         if window_interacted {
             if self.active_table_key.as_deref() != Some(key)
                 || self.project_preferences.dock_state.focused()
@@ -17376,17 +17877,12 @@ impl TunerApp {
             }
             let _ = self.workspace.select_cell(cell.0, cell.1);
         }
-        if let Some((row, column)) = context_menu_cell {
-            let preserve_selection = self
-                .workspace
-                .selected_cell_range()
-                .is_some_and(|selection| selection.contains(row, column));
-            if !preserve_selection {
-                let _ = self.workspace.select_cell(row, column);
+        if copy_all_requested {
+            if compare_mode == CompareValueMode::Source {
+                let _ = self.copy_all_compare_cells(self.preferences.table_display, Some(context));
+            } else if self.workspace.select_all_cells().is_ok() {
+                let _ = self.copy_cells(self.preferences.table_display, Some(context));
             }
-        }
-        if copy_all_requested && self.workspace.select_all_cells().is_ok() {
-            let _ = self.copy_cells(self.preferences.table_display, Some(context));
         }
         if paste_all_requested
             && self.workspace.select_all_cells().is_ok()
@@ -17409,12 +17905,17 @@ impl TunerApp {
             let _ = self.copy_cells(self.preferences.table_display, Some(context));
         }
         if let Some(text) = paste_requested {
-            if self.workspace.paste_cells(&text).is_ok() {
+            if paste_view_allowed
+                && self.active_table_compare_mode() == CompareValueMode::Destination
+                && self.workspace.paste_cells(&text).is_ok()
+            {
                 self.invalidate_search_after_bin_change();
             }
             if grid_paste_target {
                 self.pending_grid_paste_table = None;
             }
+        } else if grid_paste_target && !paste_view_allowed {
+            self.pending_grid_paste_table = None;
         }
         if let Some((axis_index, index)) = axis_clicked {
             if self.active_table_key.as_deref() != Some(key) {
@@ -17476,6 +17977,8 @@ impl TunerApp {
         }
         if !window_open {
             self.close_table(key);
+        } else if minimize_requested {
+            let _ = self.minimize_window(&WindowId::Table(key.to_string()));
         } else if self.active_table_key.as_deref() == Some(key) && !window_interacted {
             context.move_to_top(table_layer);
         }
@@ -22609,7 +23112,7 @@ impl TunerApp {
                         }) {
                             let blocked_reason = match &entry.descriptor.target {
                                 CommandTarget::Builtin(command) => {
-                                    self.operation_block_reason(*command)
+                                    self.command_block_reason(*command)
                                 }
                                 CommandTarget::Extension { .. } => None,
                             };
@@ -22818,6 +23321,11 @@ impl TunerApp {
                                     if long_start.clicked() { self.challenge_nooklink_long_task(&record.task_id); }
                                 });
                             }
+                            if let Some(session_id) = self.agent_tasks.pending_live_session(&record.task_id).map(str::to_owned) {
+                                if ui.button("Authorize live telemetry…").clicked() {
+                                    self.challenge_nooklink_live_telemetry(&record.task_id, &session_id);
+                                }
+                            }
                             if record.status == AgentTaskStatus::Running && record.raw_read_authorization_pending {
                                 let authorize = ui.button("Authorize task BIN byte read…");
                                 school_help::show_custom_for_response(ui.ctx(), &authorize, school_me_mode, school_help::SchoolHelpId::NookLinkChallenge);
@@ -22839,6 +23347,7 @@ impl TunerApp {
                         match &challenge.action {
                             NookLinkChallengeAction::LongStart { task_id } => { ui.label(format!("Start long/complex task {task_id}")); }
                             NookLinkChallengeAction::RawRead { task_id } => { ui.label(format!("Authorize raw BIN reads for task {task_id}")); }
+                            NookLinkChallengeAction::LiveTelemetry { task_id, .. } => { ui.label(format!("Authorize the current live ECU session for task {task_id}")); }
                             NookLinkChallengeAction::SaveAs { task_id, path, .. } => {
                                 ui.label(format!("Save As for task {task_id}"));
                                 ui.label(format!("Destination: {}", path.display()));
@@ -23765,6 +24274,7 @@ impl eframe::App for TunerApp {
         self.apply_visual_preferences(ui);
         self.poll_ui_ipc(&context);
         self.poll_background_operations(&context);
+        self.sync_main_viewport_title(&context);
         self.handle_shortcuts(&context);
         if self.preferences.show_editor
             && self
@@ -23883,8 +24393,18 @@ impl eframe::App for TunerApp {
         self.show_command_palette(&context);
         self.show_debug_report(&context);
         self.show_settings(&context);
+        self.agent_tasks
+            .revoke_stale_raw_reads(self.workspace.data_revision());
+        self.live_ecu.sync_xdf(self.workspace.xdf.as_ref());
+        self.agent_tasks
+            .revoke_live_telemetry(self.live_ecu.active_session_id().as_deref());
         self.show_nooklink_setup(&context);
         self.show_project_notepad_window(&context);
+        self.live_ecu.show(
+            &context,
+            self.workspace.bin.as_ref(),
+            self.workspace.xdf.as_ref(),
+        );
         self.show_startup_restore_prompt(&context);
         self.show_xdf_reuse_prompt(&context);
         if !school_help::show_help_window(&context, self.preferences.school_me_mode) {

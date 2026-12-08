@@ -15,7 +15,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use tuner_cal::{Conversion, ConversionError};
-use tuner_core::{sha256_hex, BinDocument, ByteRange, CoreError, Endianness, Transaction};
+use tuner_core::{
+    encode_int_bytes, encode_uint_bytes, sha256_hex, BinDocument, ByteRange, CoreError, Endianness,
+    Transaction,
+};
 
 /// Stable version marker for the normalized XDF model.
 pub const XDF_MODEL_VERSION: &str = "tuner-xdf/v1";
@@ -886,31 +889,81 @@ impl ParameterDefinition {
         column: usize,
         engineering: f64,
     ) -> Result<EngineeringWriteResult, CellAccessError> {
+        let result = self.resolve_engineering_write(engineering)?;
+        self.write_raw_cell(transaction, row, column, result.raw_value)?;
+        Ok(result)
+    }
+
+    /// Encode a full cell in its declared storage format without opening a BIN transaction.
+    pub fn encode_engineering_cell_bytes(
+        &self,
+        engineering: f64,
+    ) -> Result<Vec<u8>, CellAccessError> {
+        self.ensure_standalone_cell()?;
+        let result = self.resolve_engineering_write(engineering)?;
+        let width = self.layout.element_width_bytes();
+        let endianness = self.layout.endianness;
+        Ok(match result.raw_value {
+            RawValue::Unsigned(value) => encode_uint_bytes(width, endianness, value)?,
+            RawValue::Signed(value) => encode_int_bytes(width, endianness, value)?,
+            RawValue::Float32Bits(bits) => match endianness {
+                Endianness::Little => bits.to_le_bytes().to_vec(),
+                Endianness::Big => bits.to_be_bytes().to_vec(),
+            },
+        })
+    }
+
+    /// Return the byte offset from the XDF value address, with row/column strides applied.
+    ///
+    /// A separate axis can precede the first mapped value. Callers staging an entire
+    /// table must account for the difference between the table and the value address.
+    pub fn cell_offset_in_table(
+        &self,
+        row: usize,
+        column: usize,
+    ) -> Result<usize, CellAccessError> {
+        self.ensure_standalone_cell()?;
+        let (start_bit, _) = self.cell_bit_bounds(row, column)?;
+        self.ensure_byte_aligned(start_bit)?;
+        let range = self.cell_range(row, column)?;
+        range.start.checked_sub(self.layout.address).ok_or_else(|| {
+            CellAccessError::UnsupportedLayout {
+                semantic_id: self.semantic_id.clone(),
+                message: "cell appears before the mapped value address".to_string(),
+            }
+        })
+    }
+
+    fn ensure_standalone_cell(&self) -> Result<(), CellAccessError> {
+        self.ensure_supported_storage()?;
+        self.ensure_byte_aligned(0)?;
+        if matches!(self.kind, ParameterKind::BitField | ParameterKind::Flag)
+            || self.bit_mask.is_some()
+            || self.bit_offset.is_some()
+            || self.bit_width.is_some()
+        {
+            return Err(CellAccessError::UnsupportedLayout {
+                semantic_id: self.semantic_id.clone(),
+                message: "masked cells require the original storage bytes".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    fn resolve_engineering_write(
+        &self,
+        engineering: f64,
+    ) -> Result<EngineeringWriteResult, CellAccessError> {
         let conversion = self.compile_conversion()?;
         let raw = conversion
             .invert(engineering)
             .map_err(CellAccessError::Conversion)?;
-        let result = match self.layout.storage.numeric_kind {
+        let raw_value = match self.layout.storage.numeric_kind {
             NumericKind::Integer => {
-                let raw_value =
-                    integer_raw_value(&self.semantic_id, raw, self.layout.storage.signed)?;
-                let stored_engineering = conversion
-                    .evaluate(raw_as_f64(raw_value)?)
-                    .map_err(CellAccessError::Conversion)?;
-                self.write_raw_cell(transaction, row, column, raw_value)?;
-                EngineeringWriteResult {
-                    requested_engineering: engineering,
-                    raw_value,
-                    stored_engineering,
-                }
+                integer_raw_value(&self.semantic_id, raw, self.layout.storage.signed)?
             }
             NumericKind::Ieee754Binary32 => {
-                if self.layout.element_width_bits != 32 {
-                    return Err(CellAccessError::UnsupportedLayout {
-                        semantic_id: self.semantic_id.clone(),
-                        message: "binary32 storage must have a 32-bit element".to_string(),
-                    });
-                }
+                self.ensure_supported_storage()?;
                 let narrowed = raw as f32;
                 if !narrowed.is_finite() {
                     return Err(CellAccessError::InvalidValue {
@@ -920,26 +973,24 @@ impl ParameterDefinition {
                             .to_string(),
                     });
                 }
-                let raw_value = RawValue::Float32Bits(narrowed.to_bits());
-                let stored_engineering = conversion
-                    .evaluate(narrowed as f64)
-                    .map_err(CellAccessError::Conversion)?;
-                self.write_raw_cell(transaction, row, column, raw_value)?;
-                EngineeringWriteResult {
-                    requested_engineering: engineering,
-                    raw_value,
-                    stored_engineering,
-                }
+                RawValue::Float32Bits(narrowed.to_bits())
             }
             NumericKind::Unsupported => {
                 return Err(CellAccessError::UnsupportedLayout {
                     semantic_id: self.semantic_id.clone(),
                     message: "engineering access is unavailable for unsupported storage"
                         .to_string(),
-                })
+                });
             }
         };
-        Ok(result)
+        let stored_engineering = conversion
+            .evaluate(raw_as_f64(raw_value)?)
+            .map_err(CellAccessError::Conversion)?;
+        Ok(EngineeringWriteResult {
+            requested_engineering: engineering,
+            raw_value,
+            stored_engineering,
+        })
     }
 
     /// Read one raw scalar or table cell from a BIN document.
@@ -2636,15 +2687,35 @@ fn parse_parameter(
     } else {
         checked_stride_from_usize(&object, width_bits)?
     };
-    let (row_stride_bits, column_stride_bits) =
-        if explicit_row_stride_bits == Some(0) && explicit_column_stride_bits == Some(0) {
-            (packed_row_stride_bits, packed_column_stride_bits)
-        } else {
-            (
-                explicit_row_stride_bits.unwrap_or(packed_row_stride_bits),
-                explicit_column_stride_bits.unwrap_or(packed_column_stride_bits),
-            )
-        };
+    // Interleaved one-row curves can put their pair stride in Z's major field,
+    // even though their consecutive values are addressed by XDF column.
+    let pair_stride = explicit_row_stride_bits.filter(|&stride| {
+        kind == ParameterKind::Table
+            && dimensions.rows == 1
+            && dimensions.columns > 1
+            && explicit_column_stride_bits.unwrap_or(0) == 0
+            && stride > packed_column_stride_bits
+            && axes.iter().any(|axis| {
+                axis.id.eq_ignore_ascii_case("x")
+                    && axis.count == dimensions.columns
+                    && axis.element_width_bits == width_bits
+                    && axis.stride_bits == stride
+                    && axis
+                        .address
+                        .and_then(|start| start.checked_add(width_bits / 8))
+                        == Some(address)
+            })
+    });
+    let (row_stride_bits, column_stride_bits) = if let Some(pair_stride) = pair_stride {
+        (packed_row_stride_bits, pair_stride)
+    } else if explicit_row_stride_bits == Some(0) && explicit_column_stride_bits == Some(0) {
+        (packed_row_stride_bits, packed_column_stride_bits)
+    } else {
+        (
+            explicit_row_stride_bits.unwrap_or(packed_row_stride_bits),
+            explicit_column_stride_bits.unwrap_or(packed_column_stride_bits),
+        )
+    };
     let range = calculate_range(
         &object,
         address,
@@ -6203,6 +6274,60 @@ mod tests {
             </XDFCONSTANT></XDFFORMAT>"#
         );
         XdfDocument::parse(source.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn live_encoding_preserves_interleaved_curve_axis() {
+        let document = XdfDocument::parse(
+            br#"<XDFFORMAT><XDFTABLE><title>Lambda</title>
+                <XDFAXIS id="x">
+                    <EMBEDDEDDATA mmedtypeflags="0x10000" mmedaddress="0x20"
+                        mmedelementsizebits="32" mmedcolcount="2" mmedmajorstridebits="64" />
+                    <indexcount>2</indexcount>
+                </XDFAXIS>
+                <XDFAXIS id="z">
+                    <EMBEDDEDDATA mmedtypeflags="0x10000" mmedaddress="0x24"
+                        mmedelementsizebits="32" mmedrowcount="1" mmedcolcount="2"
+                        mmedmajorstridebits="64" mmedminorstridebits="0" />
+                </XDFAXIS>
+            </XDFTABLE></XDFFORMAT>"#,
+        )
+        .unwrap();
+        let parameter = &document.parameters[0];
+        let mut packed = [
+            0x44, 0x7a, 0, 0, 0x3f, 0x80, 0, 0, 0x44, 0xfa, 0, 0, 0x3f, 0x80, 0, 0,
+        ];
+        let relative = parameter.cell_offset_in_table(0, 1).unwrap();
+        assert_eq!(relative, 8);
+        let offset = parameter.layout.address - 0x20 + relative;
+        let bytes = parameter.encode_engineering_cell_bytes(0.75).unwrap();
+        packed[offset..offset + bytes.len()].copy_from_slice(&bytes);
+        assert_eq!(
+            packed,
+            [0x44, 0x7a, 0, 0, 0x3f, 0x80, 0, 0, 0x44, 0xfa, 0, 0, 0x3f, 0x40, 0, 0]
+        );
+        assert!(parameter.cell_offset_in_table(0, 2).is_err());
+    }
+
+    #[test]
+    fn live_encoding_honors_conversion_and_storage_bounds() {
+        let document = parse_constant("0x00", "16", "0x01", "2 * X + 1");
+        let parameter = &document.parameters[0];
+        assert_eq!(
+            parameter.encode_engineering_cell_bytes(-3.0).unwrap(),
+            [0xff, 0xfe]
+        );
+        assert!(parameter.encode_engineering_cell_bytes(65_537.0).is_err());
+        assert!(parameter.encode_engineering_cell_bytes(f64::NAN).is_err());
+    }
+
+    #[test]
+    fn live_encoding_rejects_masked_storage_without_original_bytes() {
+        let mut document = parse_constant("0x00", "16", "0x00", "X");
+        let parameter = &mut document.parameters[0];
+        parameter.bit_mask = Some(0b1010);
+        assert!(parameter.encode_engineering_cell_bytes(2.0).is_err());
+        assert!(parameter.cell_offset_in_table(0, 0).is_err());
     }
 
     #[test]

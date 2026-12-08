@@ -453,21 +453,26 @@ fn transfer_request_arguments(request: &JsonValue) -> Result<TransferRequestArgu
     let destination_bin = required_path(request, "destination_bin")?;
     let source_xdf = required_path(request, "source_xdf")?;
     let destination_xdf = required_path(request, "destination_xdf")?;
-    let selected = request.get("selected").and_then(|value| match value {
-        JsonValue::Array(values) => {
+    let selected = match request.get("selected") {
+        None => None,
+        Some(JsonValue::Array(values)) => {
             let mut out = BTreeSet::new();
             for value in values {
                 match value {
                     JsonValue::String(text) if !text.trim().is_empty() => {
                         out.insert(text.clone());
                     }
-                    _ => return None,
+                    _ => {
+                        return Err(ApiError::new(
+                            "selected must contain only non-blank strings",
+                        ))
+                    }
                 }
             }
             Some(out)
         }
-        _ => None,
-    });
+        Some(_) => return Err(ApiError::new("selected must be an array of parameter IDs")),
+    };
     let approved_address_reviews = request
         .get("approved_address_reviews")
         .and_then(|value| match value {
@@ -1920,6 +1925,25 @@ mod tests {
             .map(str::to_owned)
             .collect::<BTreeSet<_>>();
         assert_eq!(arguments.selected, Some(expected));
+    }
+
+    #[test]
+    fn transfer_request_distinguishes_invalid_empty_and_omitted_selection() {
+        let paths = r#""source_bin":"source.bin","destination_bin":"destination.bin","source_xdf":"source.xdf","destination_xdf":"destination.xdf""#;
+        for invalid in [r#""rpm""#, "null", "{}", r#"["rpm", 7]"#, r#"[" "]"#] {
+            let request = parse_request(&format!(r#"{{{paths},"selected":{invalid}}}"#)).unwrap();
+            let Err(error) = transfer_request_arguments(&request) else {
+                panic!("invalid selected must be rejected: {invalid}");
+            };
+            assert!(error.message.contains("selected"));
+        }
+        for (field, expected) in [("", None), (r#","selected":[]"#, Some(BTreeSet::new()))] {
+            let request = parse_request(&format!("{{{paths}{field}}}")).unwrap();
+            assert_eq!(
+                transfer_request_arguments(&request).unwrap().selected,
+                expected
+            );
+        }
     }
 
     #[test]
