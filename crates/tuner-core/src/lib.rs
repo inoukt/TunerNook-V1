@@ -51,6 +51,17 @@ pub enum CoreError {
         path: PathBuf,
         message: String,
     },
+    PreExportVerificationFailed {
+        message: String,
+    },
+}
+
+/// Byte range that must remain identical to a baseline ROM before export (e.g., bootloader).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProtectedRange {
+    pub label: String,
+    pub start: usize,
+    pub end: usize,
 }
 
 impl fmt::Display for CoreError {
@@ -108,6 +119,9 @@ impl fmt::Display for CoreError {
                 "invalid path for {operation} ('{}'): {message}",
                 path.display()
             ),
+            Self::PreExportVerificationFailed { message } => {
+                write!(f, "pre-export verification failed: {message}")
+            }
         }
     }
 }
@@ -464,8 +478,33 @@ impl BinDocument {
         drop(file);
         // Hard-linking the fully synced temporary file publishes the target with
         // create-new/no-clobber semantics on filesystems that support hard links.
-        // Unlike rename, this cannot replace an output created by a concurrent actor.
+        // Fall back to direct create_new write on FAT32/exFAT/SMB where hard links
+        // are unsupported, and keep post-publish temp cleanup non-fatal.
         if let Err(error) = fs::hard_link(&temporary, target) {
+            let unsupported = error.kind() == std::io::ErrorKind::Unsupported
+                || matches!(error.raw_os_error(), Some(1 | 50));
+            if unsupported {
+                let _ = fs::remove_file(&temporary);
+                let mut direct = match OpenOptions::new().write(true).create_new(true).open(target)
+                {
+                    Ok(opened) => opened,
+                    Err(open_err) if open_err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        return Err(CoreError::SaveTargetExists {
+                            path: target.to_path_buf(),
+                        });
+                    }
+                    Err(open_err) => return Err(io_error("create output BIN", target, open_err)),
+                };
+                if let Err(write_err) = direct.write_all(&self.data) {
+                    let _ = fs::remove_file(target);
+                    return Err(io_error("write output BIN", target, write_err));
+                }
+                if let Err(sync_err) = direct.sync_all() {
+                    let _ = fs::remove_file(target);
+                    return Err(io_error("sync output BIN", target, sync_err));
+                }
+                return Ok(());
+            }
             let _ = fs::remove_file(&temporary);
             if error.kind() == std::io::ErrorKind::AlreadyExists {
                 return Err(CoreError::SaveTargetExists {
@@ -474,10 +513,62 @@ impl BinDocument {
             }
             return Err(io_error("atomically publish BIN", target, error));
         }
-        if let Err(error) = fs::remove_file(&temporary) {
-            return Err(io_error("remove temporary BIN", &temporary, error));
+        let _ = fs::remove_file(&temporary);
+        Ok(())
+    }
+
+    /// Verify that all protected byte ranges remain identical to `baseline` (e.g. bootloader).
+    pub fn verify_protected_ranges(
+        &self,
+        baseline: &[u8],
+        ranges: &[ProtectedRange],
+    ) -> Result<(), CoreError> {
+        if self.data.len() != baseline.len() {
+            return Err(CoreError::PreExportVerificationFailed {
+                message: format!(
+                    "ROM size {} does not match baseline size {}",
+                    self.data.len(),
+                    baseline.len()
+                ),
+            });
+        }
+        for range in ranges {
+            if range.start > range.end || range.end > self.data.len() {
+                return Err(CoreError::PreExportVerificationFailed {
+                    message: format!(
+                        "protected range '{}' (0x{:X}..0x{:X}) is out of bounds for size 0x{:X}",
+                        range.label,
+                        range.start,
+                        range.end,
+                        self.data.len()
+                    ),
+                });
+            }
+            if self.data[range.start..range.end] != baseline[range.start..range.end] {
+                return Err(CoreError::PreExportVerificationFailed {
+                    message: format!(
+                        "protected range '{}' (0x{:X}..0x{:X}) was modified",
+                        range.label, range.start, range.end
+                    ),
+                });
+            }
         }
         Ok(())
+    }
+
+    /// Run a caller-supplied pre-export verifier (protected ranges, checksums, etc.)
+    /// before writing the BIN to disk.
+    pub fn save_as_verified<F>(
+        &self,
+        target: impl AsRef<Path>,
+        verifier: F,
+    ) -> Result<(), CoreError>
+    where
+        F: FnOnce(&[u8]) -> Result<(), String>,
+    {
+        verifier(&self.data)
+            .map_err(|message| CoreError::PreExportVerificationFailed { message })?;
+        self.save_as(target)
     }
 }
 
@@ -1299,6 +1390,40 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), vec![10, 20, 30]);
         assert!(document.save_as(&path).is_err());
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn verify_protected_ranges_and_save_as_verified_block_bad_exports() {
+        let baseline = vec![1, 2, 3, 4, 5, 6];
+        let mut modified = BinDocument::from_bytes(baseline.clone());
+        let ranges = [ProtectedRange {
+            label: "Bootloader".into(),
+            start: 0,
+            end: 3,
+        }];
+        assert!(modified.verify_protected_ranges(&baseline, &ranges).is_ok());
+
+        let mut tx = modified.transaction("mutate boot");
+        tx.write_bytes(1, &[99]).unwrap();
+        tx.commit().unwrap();
+        assert!(matches!(
+            modified.verify_protected_ranges(&baseline, &ranges),
+            Err(CoreError::PreExportVerificationFailed { .. })
+        ));
+
+        let path = unique_test_path("verified");
+        let err = modified.save_as_verified(&path, |bytes| {
+            if bytes[1] != baseline[1] {
+                Err("bootloader changed".into())
+            } else {
+                Ok(())
+            }
+        });
+        assert!(matches!(
+            err,
+            Err(CoreError::PreExportVerificationFailed { .. })
+        ));
+        assert!(!path.exists());
     }
 
     #[test]

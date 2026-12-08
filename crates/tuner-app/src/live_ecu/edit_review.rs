@@ -122,12 +122,26 @@ impl Panel {
             .filter(|xdf| xdf.exact_sha256 == binding.xdf_sha256)
             .ok_or("The active XDF does not match the profile.")?;
         let bin = bin.ok_or("A reference BIN is required for the review.")?;
-        if !profile
+        let entry = profile
             .entries
             .iter()
-            .any(|entry| entry.id == intent.parameter_id)
-        {
-            return Err("The active profile does not list this XDF parameter.".into());
+            .find(|entry| entry.id == intent.parameter_id)
+            .ok_or("The active profile does not list this XDF parameter.")?;
+        if let Some(min) = entry.min_eng {
+            if intent.engineering_value < min {
+                return Err(format!(
+                    "Proposed value {} is below profile safety minimum {min}.",
+                    intent.engineering_value
+                ));
+            }
+        }
+        if let Some(max) = entry.max_eng {
+            if intent.engineering_value > max {
+                return Err(format!(
+                    "Proposed value {} exceeds profile safety maximum {max}.",
+                    intent.engineering_value
+                ));
+            }
         }
         let parameter = xdf
             .parameter(&intent.parameter_id)

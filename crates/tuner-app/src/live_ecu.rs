@@ -15,6 +15,9 @@ pub(crate) struct Profile {
     ecu: String,
     bin_sha256: String,
     xdf_sha256: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    shadow_base: Option<u32>,
     entries: Vec<Entry>,
 }
 
@@ -29,6 +32,17 @@ struct Entry {
     column_major: bool,
     offset: u32,
     length: u32,
+    #[serde(default)]
+    bit: Option<u8>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    map1_offset: Option<u32>,
+    #[serde(default)]
+    min_eng: Option<f64>,
+    #[serde(default)]
+    max_eng: Option<f64>,
+    #[serde(default)]
+    interleaved_stride_bits: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -146,33 +160,62 @@ pub(crate) fn validate_profile(
         if entry.column_major != storage.column_major {
             return Err(invalid("column_major"));
         }
-        let width = bits as usize;
-        let length = entry
-            .rows
-            .checked_mul(entry.columns)
-            .and_then(|count| count.checked_mul(width / 8))
-            .ok_or_else(|| invalid("length"))?;
-        if length != entry.length as usize
-            || length != layout.range.len()
-            || layout.range.end > bin.len()
-        {
-            return Err(invalid("length"));
+        if let Some(bit) = entry.bit {
+            if bit >= 32 {
+                return Err(invalid("bit (must be 0..31)"));
+            }
         }
-        let (row_words, column_words) = if entry.column_major {
-            (1, entry.rows)
-        } else {
-            (entry.columns, 1)
-        };
-        let stride_matches = |words: usize, actual: i64| {
-            words
-                .checked_mul(width)
-                .and_then(|bits| i64::try_from(bits).ok())
-                == Some(actual)
-        };
-        if (entry.rows > 1 && !stride_matches(row_words, layout.row_stride_bits))
-            || (entry.columns > 1 && !stride_matches(column_words, layout.column_stride_bits))
+        if entry.min_eng.is_some_and(|v| !v.is_finite())
+            || entry.max_eng.is_some_and(|v| !v.is_finite())
+            || matches!((entry.min_eng, entry.max_eng), (Some(lo), Some(hi)) if lo > hi)
         {
-            return Err(invalid("packed strides"));
+            return Err(invalid("safety clamp bounds"));
+        }
+        let width = bits as usize;
+        let is_1d = entry.rows == 1 || entry.columns == 1;
+        if let Some(stride_bits) = entry.interleaved_stride_bits {
+            if !is_1d || stride_bits < (width as i64) * 2 || stride_bits % (width as i64) != 0 {
+                return Err(invalid("interleaved_stride_bits"));
+            }
+            let active_stride = if entry.columns > 1 {
+                layout.column_stride_bits
+            } else {
+                layout.row_stride_bits
+            };
+            if active_stride != stride_bits {
+                return Err(invalid("interleaved 1D stride"));
+            }
+            if entry.length as usize != layout.range.len() || layout.range.end > bin.len() {
+                return Err(invalid("length"));
+            }
+        } else {
+            let length = entry
+                .rows
+                .checked_mul(entry.columns)
+                .and_then(|count| count.checked_mul(width / 8))
+                .ok_or_else(|| invalid("length"))?;
+            if length != entry.length as usize
+                || length != layout.range.len()
+                || layout.range.end > bin.len()
+            {
+                return Err(invalid("length"));
+            }
+            let (row_words, column_words) = if entry.column_major {
+                (1, entry.rows)
+            } else {
+                (entry.columns, 1)
+            };
+            let stride_matches = |words: usize, actual: i64| {
+                words
+                    .checked_mul(width)
+                    .and_then(|bits| i64::try_from(bits).ok())
+                    == Some(actual)
+            };
+            if (entry.rows > 1 && !stride_matches(row_words, layout.row_stride_bits))
+                || (entry.columns > 1 && !stride_matches(column_words, layout.column_stride_bits))
+            {
+                return Err(invalid("packed strides"));
+            }
         }
         let end = entry
             .offset
