@@ -326,6 +326,7 @@ mod edit_intent;
 mod edit_review;
 mod helper;
 pub(crate) use edit_intent::EditIntent;
+pub(crate) use telemetry::Channel;
 mod medg981;
 mod owner;
 #[cfg(test)]
@@ -342,7 +343,7 @@ mod transport;
 use helper::Helper;
 use medg981::{Medg981, TEL1_SIZE};
 use owner::Controller;
-use telemetry::{Channel, Observation, Quality, DISPLAY_CHANNELS};
+use telemetry::{Observation, Quality, DISPLAY_CHANNELS};
 use transport::{
     End, LiveView, ProfileBinding, Status, TelemetrySample, WorkspaceBinding, TRACE_LIMIT,
     TRACE_WINDOW_MS,

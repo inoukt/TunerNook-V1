@@ -5415,6 +5415,7 @@ pub struct TunerApp {
     formula_editor_draft: String,
     pub operations: OperationCoordinator,
     ui_ipc: Option<ui_ipc::UiIpcServer>,
+    ui_ipc_waker_attached: bool,
     agent_tasks: AgentTaskStore,
     xdf_editor: xdf_editor::XdfEditorState,
     agent_task_draft_revisions: BTreeMap<String, u64>,
@@ -6273,6 +6274,7 @@ impl TunerApp {
             formula_editor_draft: String::new(),
             operations: OperationCoordinator::default(),
             ui_ipc,
+            ui_ipc_waker_attached: false,
             agent_tasks: AgentTaskStore::default(),
             xdf_editor: xdf_editor::XdfEditorState::default(),
             agent_task_draft_revisions: BTreeMap::new(),
@@ -6349,6 +6351,7 @@ impl TunerApp {
             formula_editor_draft: String::new(),
             operations: OperationCoordinator::default(),
             ui_ipc: None,
+            ui_ipc_waker_attached: false,
             agent_tasks: AgentTaskStore::default(),
             xdf_editor: xdf_editor::XdfEditorState::default(),
             agent_task_draft_revisions: BTreeMap::new(),
@@ -9866,6 +9869,13 @@ impl TunerApp {
     }
 
     fn poll_ui_ipc(&mut self, context: &egui::Context) {
+        if !self.ui_ipc_waker_attached {
+            if let Some(server) = &self.ui_ipc {
+                let ctx = context.clone();
+                server.set_waker(std::sync::Arc::new(move || ctx.request_repaint()));
+                self.ui_ipc_waker_attached = true;
+            }
+        }
         const MAX_REQUESTS_PER_FRAME: usize = 32;
         let mut processed = 0;
         while processed < MAX_REQUESTS_PER_FRAME {
@@ -9878,9 +9888,6 @@ impl TunerApp {
         }
         if processed == MAX_REQUESTS_PER_FRAME {
             context.request_repaint();
-        }
-        if self.ui_ipc.is_some() {
-            context.request_repaint_after(Duration::from_millis(50));
         }
     }
 
@@ -10136,6 +10143,7 @@ impl TunerApp {
                         "agent_task requires a task payload.",
                     );
                 };
+                let is_poll = matches!(command, AgentTaskCommand::Poll { .. });
                 let result = match command {
                     AgentTaskCommand::Start { capability, goal } => {
                         if self.operations.is_busy()
@@ -10204,7 +10212,9 @@ impl TunerApp {
                         self.agent_tasks.fail(&task_id, message).map(|()| task_id)
                     }
                 };
-                self.flush_agent_task_history();
+                if !is_poll {
+                    self.flush_agent_task_history();
+                }
                 match result.and_then(|id| self.agent_tasks.poll(&id)) {
                     Ok(record) => {
                         ui_ipc::UiIpcResponse::ok(request, "Agent task state.", Some(json!(record)))
@@ -10262,7 +10272,18 @@ impl TunerApp {
                     Err(reason) => return error(&reason.message),
                 }
                 match self.live_ecu.live_view(trace.window_ms, trace.sample_limit) {
-                    Some(view) if view.snapshot.session_id == session_id => {
+                    Some(mut view) if view.snapshot.session_id == session_id => {
+                        if let Some(wanted) = &trace.channels {
+                            if let Some(latest) = &mut view.snapshot.latest {
+                                latest.packet.channels.retain(|ch, _| wanted.contains(ch));
+                            }
+                            for sample in &mut view.recent {
+                                sample
+                                    .packet
+                                    .channels
+                                    .retain(|ch, _| wanted.contains(ch));
+                            }
+                        }
                         ui_ipc::UiIpcResponse::ok(request, "Live ECU telemetry.", Some(json!(view)))
                     }
                     _ => error("The live ECU session changed. Request live telemetry again."),

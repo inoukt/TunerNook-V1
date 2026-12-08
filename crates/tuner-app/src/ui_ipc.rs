@@ -6,10 +6,10 @@ use std::process;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::AgentTaskCommand;
 use serde::{Deserialize, Serialize};
@@ -25,6 +25,8 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) struct LiveTraceRequest {
     pub window_ms: u64,
     pub sample_limit: usize,
+    #[serde(default)]
+    pub channels: Option<Vec<crate::live_ecu::Channel>>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -285,10 +287,13 @@ impl UiIpcCall {
     }
 }
 
+type WakeHook = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
+
 pub(crate) struct UiIpcServer {
     endpoint: UiIpcEndpoint,
     receiver: Receiver<UiIpcCall>,
     stop: Arc<AtomicBool>,
+    wake: WakeHook,
     accept_thread: Option<JoinHandle<()>>,
 }
 
@@ -310,11 +315,13 @@ impl UiIpcServer {
 
         let (sender, receiver) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
+        let wake: WakeHook = Arc::new(Mutex::new(None));
         let accept_stop = Arc::clone(&stop);
+        let accept_wake = Arc::clone(&wake);
         let accept_token = token;
         let accept_thread = match thread::Builder::new()
             .name("tunernook-ui-ipc".to_string())
-            .spawn(move || accept_loop(listener, sender, accept_token, accept_stop))
+            .spawn(move || accept_loop(listener, sender, accept_token, accept_stop, accept_wake))
         {
             Ok(thread) => thread,
             Err(error) => {
@@ -327,8 +334,15 @@ impl UiIpcServer {
             endpoint,
             receiver,
             stop,
+            wake,
             accept_thread: Some(accept_thread),
         })
+    }
+
+    pub(crate) fn set_waker(&self, waker: Arc<dyn Fn() + Send + Sync>) {
+        if let Ok(mut guard) = self.wake.lock() {
+            *guard = Some(waker);
+        }
     }
 
     pub(crate) fn try_recv(&self) -> Option<UiIpcCall> {
@@ -582,6 +596,7 @@ fn accept_loop(
     sender: Sender<UiIpcCall>,
     token: String,
     stop: Arc<AtomicBool>,
+    wake: WakeHook,
 ) {
     let connection_count = Arc::new(AtomicUsize::new(0));
     while !stop.load(Ordering::Acquire) {
@@ -593,6 +608,7 @@ fn accept_loop(
                 let connection_sender = sender.clone();
                 let connection_token = token.clone();
                 let connection_stop = Arc::clone(&stop);
+                let connection_wake = Arc::clone(&wake);
                 let _ = thread::Builder::new()
                     .name("tunernook-ui-ipc-client".to_string())
                     .spawn(move || {
@@ -602,6 +618,7 @@ fn accept_loop(
                             connection_sender,
                             connection_token,
                             connection_stop,
+                            connection_wake,
                         )
                     });
             }
@@ -618,8 +635,10 @@ fn serve_connection(
     sender: Sender<UiIpcCall>,
     token: String,
     stop: Arc<AtomicBool>,
+    wake: WakeHook,
 ) {
     let _ = stream.set_nonblocking(false);
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(RESPONSE_TIMEOUT));
     let _ = stream.set_write_timeout(Some(RESPONSE_TIMEOUT));
     let mut reader = BufReader::new(stream);
@@ -643,7 +662,7 @@ fn serve_connection(
             }
         };
         let response = match parse_request(request_line) {
-            Ok(request) => authenticate_and_enqueue(request, &sender, &token, &stop),
+            Ok(request) => authenticate_and_enqueue(request, &sender, &token, &stop, &wake),
             Err(error) => {
                 UiIpcResponse::error(None, "request", format!("Invalid JSONL request: {error}"))
             }
@@ -656,26 +675,27 @@ fn serve_connection(
 }
 
 fn parse_request(line: &str) -> serde_json::Result<UiIpcRequest> {
-    let request: UiIpcRequest = serde_json::from_str(line)?;
-    let payload_field = match request.action.trim() {
-        "live_telemetry" => Some("live_trace"),
-        "live_edit_proposal" => Some("live_edit"),
-        _ => None,
-    };
-    if let Some(payload_field) = payload_field {
-        let fields: serde_json::Map<String, Value> = serde_json::from_str(line)?;
-        if fields.keys().any(|field| {
-            !matches!(
-                field.as_str(),
-                "protocol" | "token" | "request_id" | "action" | "task_id"
-            ) && field != payload_field
-        }) {
-            return Err(serde::de::Error::custom(
-                "Live ECU actions accept only a task ID and their typed payload.",
-            ));
+    let value: Value = serde_json::from_str(line)?;
+    if let Some(fields) = value.as_object() {
+        let payload_field = match fields.get("action").and_then(Value::as_str).map(str::trim) {
+            Some("live_telemetry") => Some("live_trace"),
+            Some("live_edit_proposal") => Some("live_edit"),
+            _ => None,
+        };
+        if let Some(payload_field) = payload_field {
+            if fields.keys().any(|field| {
+                !matches!(
+                    field.as_str(),
+                    "protocol" | "token" | "request_id" | "action" | "task_id"
+                ) && field != payload_field
+            }) {
+                return Err(serde::de::Error::custom(
+                    "Live ECU actions accept only a task ID and their typed payload.",
+                ));
+            }
         }
     }
-    Ok(request)
+    serde_json::from_value(value)
 }
 
 fn authenticate_and_enqueue(
@@ -683,6 +703,7 @@ fn authenticate_and_enqueue(
     sender: &Sender<UiIpcCall>,
     token: &str,
     stop: &Arc<AtomicBool>,
+    wake: &WakeHook,
 ) -> UiIpcResponse {
     if request.protocol.as_deref() != Some(UI_IPC_PROTOCOL) {
         return UiIpcResponse::error(
@@ -703,9 +724,22 @@ fn authenticate_and_enqueue(
     if sender.send(UiIpcCall { request, responder }).is_err() {
         return UiIpcResponse::error(None, action, "The TunerNook UI is no longer available.");
     }
+    if let Ok(guard) = wake.lock() {
+        if let Some(waker) = guard.as_ref() {
+            waker();
+        }
+    }
+    let started = Instant::now();
     loop {
         if stop.load(Ordering::Acquire) {
             return UiIpcResponse::error(None, action, "The TunerNook UI is shutting down.");
+        }
+        if started.elapsed() >= RESPONSE_TIMEOUT {
+            return UiIpcResponse::error(
+                None,
+                action,
+                "Timed out waiting for the TunerNook UI thread to respond.",
+            );
         }
         match receiver.recv_timeout(Duration::from_millis(100)) {
             Ok(response) => return response,
@@ -718,8 +752,9 @@ fn authenticate_and_enqueue(
 }
 
 fn write_response(writer: &mut TcpStream, response: &UiIpcResponse) -> io::Result<()> {
-    serde_json::to_writer(&mut *writer, response).map_err(io::Error::other)?;
-    writer.write_all(b"\n")?;
+    let mut payload = serde_json::to_vec(response).map_err(io::Error::other)?;
+    payload.push(b'\n');
+    writer.write_all(&payload)?;
     writer.flush()
 }
 
