@@ -1,12 +1,60 @@
-//! Verified table transactions for an already identified MEDG9.8.1 session.
+//! Verified table transactions for an already identified ECU with an overlay.
 //! The caller owns firmware/profile identity and operator approval.
 
-const MAGIC_ADDR: u32 = 0x0080_B000;
-const MASK_ADDR: u32 = 0x0080_B008;
-const SLOT_ADDR: u32 = 0x0080_B010;
-const TUNE: u32 = u32::from_be_bytes(*b"TUNE");
-const WRITE_CHUNK: usize = 40;
-const READ_CHUNK: usize = 128;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WordOrder {
+    Big,
+    Little,
+}
+
+impl WordOrder {
+    fn read(self, bytes: [u8; 4]) -> u32 {
+        match self {
+            Self::Big => u32::from_be_bytes(bytes),
+            Self::Little => u32::from_le_bytes(bytes),
+        }
+    }
+
+    fn encode(self, value: u32) -> [u8; 4] {
+        match self {
+            Self::Big => value.to_be_bytes(),
+            Self::Little => value.to_le_bytes(),
+        }
+    }
+}
+
+/// The active backend supplies this trusted layout. Never deserialize it from an agent request.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ShadowLayout {
+    pub(super) header_address: u32,
+    pub(super) mask_offset: u8,
+    pub(super) slot_offset: u8,
+    pub(super) max_slot: u32,
+    pub(super) magic: u32,
+    pub(super) order: WordOrder,
+    pub(super) read_chunk: usize,
+    pub(super) write_chunk: usize,
+    /// (overlay bit, absolute address, full table byte count).
+    pub(super) tables: &'static [(u8, u32, usize)],
+}
+
+pub(super) static MEDG981_SHADOW: ShadowLayout = ShadowLayout {
+    header_address: 0x0080_B000,
+    mask_offset: 8,
+    slot_offset: 16,
+    max_slot: 3,
+    magic: u32::from_be_bytes(*b"TUNE"),
+    order: WordOrder::Big,
+    read_chunk: 128,
+    write_chunk: 40,
+    tables: &[
+        (1, 0x0080_B100, 400),
+        (4, 0x0080_B290, 640),
+        (5, 0x0080_B510, 396),
+        (6, 0x0080_B7A0, 80),
+        (7, 0x0080_B6A0, 256),
+    ],
+};
 
 pub(super) trait ShadowMemory {
     fn read(&mut self, address: u32, len: usize) -> Result<Vec<u8>, String>;
@@ -27,16 +75,23 @@ struct Header {
 }
 
 impl Header {
-    fn read(memory: &mut impl ShadowMemory) -> Result<Self, String> {
-        let bytes = memory.read(MAGIC_ADDR, 20)?;
-        if bytes.len() != 20 {
+    fn read(memory: &mut impl ShadowMemory, layout: &ShadowLayout) -> Result<Self, String> {
+        let mask = usize::from(layout.mask_offset);
+        let slot = usize::from(layout.slot_offset);
+        let len = mask.max(slot) + 4;
+        let bytes = memory.read(layout.header_address, len)?;
+        if bytes.len() != len {
             return Err("incomplete Shadow RAM header".into());
         }
-        let field = |offset| u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap());
+        let field = |offset| {
+            layout
+                .order
+                .read(bytes[offset..offset + 4].try_into().unwrap())
+        };
         Ok(Self {
             magic: field(0),
-            mask: field(8),
-            slot: field((SLOT_ADDR - MAGIC_ADDR) as usize),
+            mask: field(mask),
+            slot: field(slot),
         })
     }
 }
@@ -48,18 +103,23 @@ struct TableState {
 }
 
 impl TableState {
-    fn read(memory: &mut impl ShadowMemory, address: u32, len: usize) -> Result<Self, String> {
-        let header = Header::read(memory)?;
+    fn read(
+        memory: &mut impl ShadowMemory,
+        layout: &ShadowLayout,
+        address: u32,
+        len: usize,
+    ) -> Result<Self, String> {
+        let header = Header::read(memory, layout)?;
         let mut bytes = Vec::with_capacity(len);
-        for offset in (0..len).step_by(READ_CHUNK) {
-            let len = READ_CHUNK.min(len - offset);
+        for offset in (0..len).step_by(layout.read_chunk) {
+            let len = layout.read_chunk.min(len - offset);
             let read = memory.read(address + offset as u32, len)?;
             if read.len() != len {
                 return Err("incomplete Shadow RAM table readback".into());
             }
             bytes.extend(read);
         }
-        if Header::read(memory)? != header {
+        if Header::read(memory, layout)? != header {
             return Err("Shadow RAM header changed during table read".into());
         }
         Ok(Self { header, bytes })
@@ -68,6 +128,7 @@ impl TableState {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ShadowEditPlan {
+    layout: &'static ShadowLayout,
     bit: u8,
     address: u32,
     expected: TableState,
@@ -76,45 +137,47 @@ pub(super) struct ShadowEditPlan {
 
 impl ShadowEditPlan {
     /// Capture exact ECU bytes before staging a complete, profile-encoded table.
-    pub(super) fn stage(
+    pub(super) fn stage_for(
+        layout: &'static ShadowLayout,
         memory: &mut impl ShadowMemory,
         slot: u32,
         bit: u8,
         address: u32,
         bytes: Vec<u8>,
     ) -> Result<Self, ShadowWriteError> {
-        if !matches!(
-            (bit, address, bytes.len()),
-            (1, 0x0080_B100, 400)
-                | (4, 0x0080_B290, 640)
-                | (5, 0x0080_B510, 396)
-                | (6, 0x0080_B7A0, 80)
-                | (7, 0x0080_B6A0, 256)
-        ) {
+        let len = u32::try_from(bytes.len()).ok();
+        if bit >= 32
+            || layout.read_chunk == 0
+            || layout.write_chunk == 0
+            || bytes.is_empty()
+            || len.and_then(|size| address.checked_add(size)).is_none()
+            || !layout.tables.contains(&(bit, address, bytes.len()))
+        {
             return Err(ShadowWriteError::Conflict(
                 "unsupported Shadow RAM table range".into(),
             ));
         }
-        let expected =
-            TableState::read(memory, address, bytes.len()).map_err(ShadowWriteError::Conflict)?;
+        let expected = TableState::read(memory, layout, address, bytes.len())
+            .map_err(ShadowWriteError::Conflict)?;
         let header = expected.header;
-        if header.slot != slot || slot > 3 {
+        if header.slot != slot || slot > layout.max_slot {
             return Err(ShadowWriteError::Conflict("map slot changed".into()));
         }
-        if header.magic != TUNE && (header.magic != 0 || header.mask != 0) {
+        if header.magic != layout.magic && (header.magic != 0 || header.mask != 0) {
             return Err(ShadowWriteError::Conflict(
                 "unrecognized overlay state".into(),
             ));
         }
         let desired = TableState {
             header: Header {
-                magic: TUNE,
+                magic: layout.magic,
                 mask: header.mask | (1 << bit),
                 slot,
             },
             bytes,
         };
         Ok(Self {
+            layout,
             bit,
             address,
             expected,
@@ -131,41 +194,46 @@ impl ShadowEditPlan {
     }
 
     fn apply_verified(&self, memory: &mut impl ShadowMemory) -> Result<(), String> {
+        let layout = self.layout;
+        let mask_address = layout.header_address + u32::from(layout.mask_offset);
         let mask = self.expected.header.mask & !(1 << self.bit);
         if self.expected.header.mask != mask {
-            memory.write(MASK_ADDR, &mask.to_be_bytes())?;
+            memory.write(mask_address, &layout.order.encode(mask))?;
         }
         let disabled = Header {
             mask,
             ..self.expected.header
         };
-        if Header::read(memory)? != disabled {
+        if Header::read(memory, layout)? != disabled {
             return Err("could not confirm the affected overlay is disabled".into());
         }
-        for (index, chunk) in self.desired.bytes.chunks(WRITE_CHUNK).enumerate() {
-            memory.write(self.address + (index * WRITE_CHUNK) as u32, chunk)?;
+        for (index, chunk) in self.desired.bytes.chunks(layout.write_chunk).enumerate() {
+            memory.write(self.address + (index * layout.write_chunk) as u32, chunk)?;
         }
-        let staged = TableState::read(memory, self.address, self.desired.bytes.len())?;
+        let staged = TableState::read(memory, layout, self.address, self.desired.bytes.len())?;
         if staged.header != disabled || staged.bytes != self.desired.bytes {
             return Err("staged Shadow RAM bytes or header did not match".into());
         }
         if disabled.magic != self.desired.header.magic {
-            memory.write(MAGIC_ADDR, &self.desired.header.magic.to_be_bytes())?;
+            memory.write(
+                layout.header_address,
+                &layout.order.encode(self.desired.header.magic),
+            )?;
         }
         let before_enable = Header {
             mask,
             ..self.desired.header
         };
-        if Header::read(memory)? != before_enable {
+        if Header::read(memory, layout)? != before_enable {
             return Err("Shadow RAM header changed before enabling the table".into());
         }
         if mask != self.desired.header.mask {
-            memory.write(MASK_ADDR, &self.desired.header.mask.to_be_bytes())?;
+            memory.write(mask_address, &layout.order.encode(self.desired.header.mask))?;
         }
-        let final_state = TableState::read(memory, self.address, self.desired.bytes.len())?;
+        let final_state = TableState::read(memory, layout, self.address, self.desired.bytes.len())?;
         if final_state != self.desired {
             if final_state.header == self.desired.header && mask != self.desired.header.mask {
-                memory.write(MASK_ADDR, &mask.to_be_bytes())?;
+                memory.write(mask_address, &layout.order.encode(mask))?;
             }
             return Err("final Shadow RAM bytes or header did not match".into());
         }
@@ -198,8 +266,9 @@ impl ShadowWriter {
                 "reconcile the previous write first".into(),
             ));
         }
-        let current = TableState::read(memory, plan.address, plan.expected.bytes.len())
-            .map_err(ShadowWriteError::Conflict)?;
+        let current =
+            TableState::read(memory, plan.layout, plan.address, plan.expected.bytes.len())
+                .map_err(ShadowWriteError::Conflict)?;
         if current != plan.expected {
             return Err(ShadowWriteError::Conflict(
                 "live table or header changed after staging".into(),
@@ -220,8 +289,9 @@ impl ShadowWriter {
         let Some(plan) = &self.unresolved else {
             return Ok(Reconciled::NoPendingWrite);
         };
-        let current = TableState::read(memory, plan.address, plan.expected.bytes.len())
-            .map_err(ShadowWriteError::Unknown)?;
+        let current =
+            TableState::read(memory, plan.layout, plan.address, plan.expected.bytes.len())
+                .map_err(ShadowWriteError::Unknown)?;
         if current == plan.expected {
             self.unresolved = None;
             return Ok(Reconciled::Unchanged);
@@ -284,7 +354,9 @@ mod tests {
         memory.seed(0x0080B008, &0x24_u32.to_be_bytes());
         memory.seed(0x0080B010, &1_u32.to_be_bytes());
         memory.seed(0x0080B290, &[5_u8; 640]);
-        let plan = ShadowEditPlan::stage(&mut memory, 1, 4, 0x0080B290, vec![7; 640]).unwrap();
+        let plan =
+            ShadowEditPlan::stage_for(&MEDG981_SHADOW, &mut memory, 1, 4, 0x0080B290, vec![7; 640])
+                .unwrap();
         (memory, plan)
     }
 
@@ -377,9 +449,48 @@ mod tests {
     }
 
     #[test]
+    fn another_overlay_layout_uses_its_own_addresses_endianness_and_limits() {
+        static OTHER: ShadowLayout = ShadowLayout {
+            header_address: 0x600,
+            mask_offset: 4,
+            slot_offset: 8,
+            max_slot: 7,
+            magic: u32::from_be_bytes(*b"FAKE"),
+            order: WordOrder::Little,
+            read_chunk: 12,
+            write_chunk: 3,
+            tables: &[(2, 0x800, 8)],
+        };
+        let mut memory = Memory::default();
+        memory.seed(0x600, &u32::from_be_bytes(*b"FAKE").to_le_bytes());
+        memory.seed(0x608, &1_u32.to_le_bytes());
+        let request =
+            ShadowEditPlan::stage_for(&OTHER, &mut memory, 1, 2, 0x800, vec![3; 8]).unwrap();
+        ShadowWriter::default().apply(&mut memory, request).unwrap();
+        assert_eq!(memory.read(0x604, 4).unwrap(), [4, 0, 0, 0]);
+        assert_eq!(
+            memory.writes,
+            [
+                (0x800, vec![3; 3]),
+                (0x803, vec![3; 3]),
+                (0x806, vec![3; 2]),
+                (0x604, vec![4, 0, 0, 0])
+            ]
+        );
+    }
+
+    #[test]
     fn telemetry_range_never_stages_as_a_table() {
         let (mut memory, _) = fixture();
-        assert!(ShadowEditPlan::stage(&mut memory, 1, 4, 0x0080BE00, vec![7; 4]).is_err());
+        assert!(ShadowEditPlan::stage_for(
+            &MEDG981_SHADOW,
+            &mut memory,
+            1,
+            4,
+            0x0080BE00,
+            vec![7; 4]
+        )
+        .is_err());
         assert!(memory.writes.is_empty());
     }
 }
