@@ -76,6 +76,9 @@ impl Device {
                 .ok_or_else(|| "Driver is not open".to_string())
                 .and_then(|device| device.request(request)),
         };
+        if result.is_err() && matches!(request, Request::Read { .. } | Request::KeepAlive) {
+            self.0 = None;
+        }
         result.unwrap_or_else(|message| Reply::Error { message })
     }
 }

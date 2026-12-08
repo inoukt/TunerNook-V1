@@ -224,7 +224,9 @@ Set `sample_limit` to zero to request the snapshot alone. The recent trace accep
 `window_ms` from 1 to 5,000 and `sample_limit` from 0 to 128. The snapshot includes the
 ECU strategy, observed telemetry layout, firmware verification status, profile and
 XDF identities when available, slot, shadow status, measured rates, and poll
-statistics. The latest sample is the same sample used by the panel. Cite its
+statistics. The adapter advertises `capabilities.channels`, `capabilities.slot_status`,
+and `capabilities.overlay_status`. The channel quality in each sample describes
+current availability for the active ECU source. The latest sample is the same sample used by the panel. Cite its
 `snapshot.session_id` and `sequence` together. The `frame_counter` is the ECU’s raw
 counter when the backend has one and may roll over. `received_ms`, `observed_ms`
 and `as_of_ms` use the app’s monotonic clock. They are meaningful within the app

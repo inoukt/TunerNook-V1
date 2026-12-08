@@ -99,9 +99,28 @@ pub fn classify<'a>(request: &[u8], response: &'a [u8]) -> Response<'a> {
         _ => Response::Unrelated,
     }
 }
+pub fn timeout_outcome(request: &[u8], pending: bool) -> Result<Reply, &'static str> {
+    if pending {
+        return Err("ECU response remained pending past the diagnostic deadline.");
+    }
+    // A 0x63 positive response omits the requested address. A late response could
+    // otherwise be assigned to the next memory read with the same length.
+    if request.first() == Some(&0x23) {
+        return Err("ECU memory read timed out; reconnect before requesting more data.");
+    }
+    Ok(Reply::Timeout)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ambiguous_memory_read_timeout_requires_a_fresh_diagnostic_connection() {
+        assert!(timeout_outcome(&Read::LegacyLambda.payload(), false).is_err());
+        assert!(timeout_outcome(&[0x01, 0x11], true).is_err());
+        assert_eq!(timeout_outcome(&[0x01, 0x11], false), Ok(Reply::Timeout));
+    }
 
     #[test]
     fn wire_accepts_only_fixed_read_operations() {

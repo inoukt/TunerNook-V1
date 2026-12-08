@@ -58,6 +58,13 @@ pub(crate) struct PollStats {
     pub(crate) malformed_frames: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub(crate) struct Capabilities {
+    pub(crate) channels: &'static [Channel],
+    pub(crate) slot_status: bool,
+    pub(crate) overlay_status: bool,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct AdapterInfo {
     pub(crate) name: &'static str,
@@ -82,6 +89,7 @@ pub(crate) struct Snapshot {
     pub(crate) status: Status,
     pub(crate) strategy: Option<String>,
     pub(crate) driver: Option<AdapterInfo>,
+    pub(crate) capabilities: Capabilities,
     pub(crate) firmware_verified: bool,
     pub(crate) workspace: WorkspaceBinding,
     pub(crate) slot: Option<Observation>,
@@ -121,6 +129,7 @@ pub(crate) struct LiveSession {
     pub(crate) message: Option<String>,
     pub(crate) strategy: Option<String>,
     pub(crate) driver: Option<AdapterInfo>,
+    pub(crate) capabilities: Capabilities,
     pub(crate) overrides: Option<ShadowObservation>,
     pub(crate) stats: PollStats,
     run_id: String,
@@ -139,6 +148,7 @@ impl Default for LiveSession {
             message: None,
             strategy: None,
             driver: None,
+            capabilities: Capabilities::default(),
             overrides: None,
             stats: PollStats::default(),
             run_id: String::new(),
@@ -162,6 +172,7 @@ impl LiveSession {
         self.message = None;
         self.strategy = None;
         self.driver = None;
+        self.capabilities = Capabilities::default();
         self.overrides = None;
         self.stats = PollStats::default();
         self.workspace = workspace;
@@ -215,7 +226,7 @@ impl LiveSession {
             })
             .map(|slot| slot as u8)
         {
-            if self.slot.is_some_and(|previous| previous != slot) {
+            if self.status == Status::Streaming && self.slot != Some(slot) {
                 self.stop_capture(End::SlotChanged, now);
                 self.generation += 1;
                 self.session_id = format!("{}.{}", self.run_id, self.generation);
@@ -307,6 +318,7 @@ impl LiveSession {
             status: self.status,
             strategy: self.strategy.clone(),
             driver: self.driver.clone(),
+            capabilities: self.capabilities,
             firmware_verified: false,
             workspace: self.workspace.clone(),
             slot: latest.packet.channels.get(&Channel::ActiveSlot).cloned(),

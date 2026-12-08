@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use super::telemetry::Packet;
 use super::transport::{
-    AdapterInfo, End, LiveSession, ShadowObservation, Status, WorkspaceBinding,
+    AdapterInfo, Capabilities, End, LiveSession, ShadowObservation, Status, WorkspaceBinding,
 };
 
 const CONTACT_TIMEOUT_MS: u64 = 3_000;
@@ -12,6 +12,7 @@ const CONTACT_TIMEOUT_MS: u64 = 3_000;
 pub(super) struct Link {
     pub(super) strategy: String,
     pub(super) adapter: AdapterInfo,
+    pub(super) capabilities: Capabilities,
 }
 
 pub(super) enum PollEvent {
@@ -145,6 +146,7 @@ fn run_adapter(
         let mut state = state.lock().unwrap();
         state.strategy = Some(link.strategy);
         state.driver = Some(link.adapter);
+        state.capabilities = link.capabilities;
     }
     let mut last_sample_ms = now();
     while stopped.try_recv() == Err(mpsc::TryRecvError::Empty) {

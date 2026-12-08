@@ -4,10 +4,53 @@ use tuner_j2534_helper::{Read, Reply, Request};
 
 use super::owner::{Adapter, Link, PollEvent};
 use super::telemetry::{Channel, Layout, Observation, Packet, Quality, Source};
-use super::transport::{AdapterInfo, ShadowObservation};
+use super::transport::{AdapterInfo, Capabilities, ShadowObservation};
 
 const STRATEGY: &[u8] = b"BA8A-14C204-KE";
 const FAST_INTERVAL_MS: u64 = 20;
+
+const CAPABILITIES: Capabilities = Capabilities {
+    channels: &[
+        Channel::Rpm,
+        Channel::VehicleSpeed,
+        Channel::PedalRaw,
+        Channel::Load,
+        Channel::ManifoldPressure,
+        Channel::ManifoldBoost,
+        Channel::BarometricPressure,
+        Channel::TipRequested,
+        Channel::TipActual,
+        Channel::TipBoost,
+        Channel::WastegateDuty,
+        Channel::SparkCylinder1,
+        Channel::KnockAdjustment,
+        Channel::Lambda,
+        Channel::WotLambda,
+        Channel::RailActual,
+        Channel::RailRequested,
+        Channel::VctRequested,
+        Channel::VctSlew,
+        Channel::Coolant,
+        Channel::ChargeAir,
+        Channel::ThrottleRaw,
+        Channel::Throttle,
+        Channel::RpmLimit,
+        Channel::ParkNeutralRaw,
+        Channel::SelectShiftRaw,
+        Channel::BrakeRaw,
+        Channel::TorqueReductionReason,
+        Channel::CylinderCut,
+        Channel::PaddleBRaw,
+        Channel::PaddleARaw,
+        Channel::ActiveSlot,
+        Channel::LaunchActive,
+        Channel::SportIdleActive,
+        Channel::LaunchTicks,
+        Channel::TachTimer,
+    ],
+    slot_status: true,
+    overlay_status: true,
+};
 
 pub(super) const TEL1_V2: Layout = Layout {
     id: "tel1_v2",
@@ -84,6 +127,7 @@ impl<D: Diagnostic> Adapter for Medg981<D> {
         self.next_keepalive_ms = now().saturating_add(1_000);
         Ok(Link {
             strategy: String::from_utf8_lossy(&bytes).into_owned(),
+            capabilities: CAPABILITIES,
             adapter: AdapterInfo {
                 name: "OpenPort 2.0",
                 api: driver.api,
@@ -96,8 +140,9 @@ impl<D: Diagnostic> Adapter for Medg981<D> {
     fn poll(&mut self, now: &dyn Fn() -> u64) -> Result<PollEvent, String> {
         let at = now();
         if at >= self.next_keepalive_ms {
-            self.next_keepalive_ms = at.saturating_add(1_000);
-            return match call(&mut self.diagnostic, Request::KeepAlive)? {
+            let reply = call(&mut self.diagnostic, Request::KeepAlive)?;
+            self.next_keepalive_ms = now().saturating_add(1_000);
+            return match reply {
                 Reply::Timeout => Ok(PollEvent::Timeout),
                 _ => Ok(PollEvent::Idle),
             };
@@ -110,9 +155,10 @@ impl<D: Diagnostic> Adapter for Medg981<D> {
             };
             let item = items[self.auxiliary_index % items.len()];
             self.auxiliary_index += 1;
-            self.next_auxiliary_ms = at.saturating_add(interval);
             let reply = call(&mut self.diagnostic, Request::Read { item })?;
-            return Ok(self.auxiliary_reply(item, reply, now()));
+            let received = now();
+            self.next_auxiliary_ms = received.saturating_add(interval);
+            return Ok(self.auxiliary_reply(item, reply, received));
         }
         if at < self.next_sample_ms {
             return Ok(PollEvent::Idle);

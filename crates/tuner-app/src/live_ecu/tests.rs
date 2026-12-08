@@ -343,7 +343,7 @@ use std::time::{Duration, Instant};
 
 use super::owner::{Controller, Link, PollEvent};
 use super::telemetry::Layout;
-use super::transport::{AdapterInfo, Status, WorkspaceBinding};
+use super::transport::{AdapterInfo, Capabilities, Status, WorkspaceBinding};
 
 const TEST_LAYOUT: Layout = Layout {
     id: "test_ecu",
@@ -359,6 +359,10 @@ impl Adapter for CanonicalFake {
     fn open(&mut self, _now: &dyn Fn() -> u64) -> Result<Link, String> {
         Ok(Link {
             strategy: "Test strategy".into(),
+            capabilities: Capabilities {
+                channels: &[Channel::Rpm],
+                ..Default::default()
+            },
             adapter: AdapterInfo {
                 name: "Test adapter",
                 api: "fixture".into(),
@@ -460,6 +464,10 @@ fn canonical_worker_serializes_adapters_and_finalizes_cancelled_and_dropped_capt
     let second = panel.active_session_id().unwrap();
     assert_ne!(first, second);
     let view = panel.live_view(1000, 10).unwrap();
+    let snapshot = serde_json::to_value(&view.snapshot).unwrap();
+    assert_eq!(snapshot["capabilities"]["channels"], json!(["rpm"]));
+    assert_eq!(snapshot["capabilities"]["overlay_status"], false);
+    assert_eq!(snapshot["capabilities"]["slot_status"], false);
     assert_eq!(view.recent.len(), 1);
     assert_eq!(view.recent[0].sequence, 1);
     assert_eq!(view.recent[0].packet.value(Channel::Rpm), Some(2999.0));
@@ -474,4 +482,69 @@ fn canonical_worker_serializes_adapters_and_finalizes_cancelled_and_dropped_capt
     assert_eq!(capture.session_id, second);
     assert_eq!(capture.end, Some(End::Disconnected));
     assert_eq!(capture.samples.len(), 1);
+}
+
+#[test]
+fn slow_auxiliary_replies_do_not_starve_primary_samples() {
+    use std::cell::Cell;
+
+    struct SlowAux<'a> {
+        clock: &'a Cell<u64>,
+        adapter: FakeAdapter,
+    }
+
+    impl Diagnostic for SlowAux<'_> {
+        fn request(&mut self, request: Request) -> Result<Reply, String> {
+            if matches!(request, Request::Read { item }
+                if !matches!(item, Read::Strategy | Read::Tel1 | Read::LegacyRpm))
+            {
+                self.clock.set(self.clock.get() + 200);
+            }
+            self.adapter.request(request)
+        }
+    }
+
+    for legacy in [false, true] {
+        let clock = Cell::new(0);
+        let now = || clock.get();
+        let state = Mutex::new(LiveSession::default());
+        state
+            .lock()
+            .unwrap()
+            .begin("slow".into(), Default::default(), 0);
+        let mut adapter = Medg981::new(SlowAux {
+            clock: &clock,
+            adapter: FakeAdapter { clock: 0, legacy },
+        });
+        adapter.open(&now).unwrap();
+        let mut samples = 0;
+        while clock.get() < 1800 {
+            if publish_event(&state, adapter.poll(&now).unwrap()).is_some() {
+                samples += 1;
+                adapter.sample_published();
+            }
+            clock.set(clock.get() + 5);
+        }
+        assert!(
+            samples >= 4,
+            "legacy={legacy}: only {samples} primary samples"
+        );
+    }
+}
+
+#[test]
+fn first_observed_slot_replaces_a_streaming_session_bound_to_unknown_slot() {
+    let mut session = LiveSession::default();
+    session.begin("binding".into(), Default::default(), 0);
+    assert!(session.publish(Packet::empty(TEST_LAYOUT), 5));
+    assert!(session.record(6));
+    let mut first_known = Packet::empty(TEST_LAYOUT);
+    first_known.insert(Channel::ActiveSlot, 2.0, Source::Ram, 10);
+    assert!(session.publish(first_known, 10));
+
+    let view = session.view(10, 1000, 10).unwrap();
+    assert_ne!(view.snapshot.session_id, "binding");
+    assert_eq!(view.snapshot.slot.unwrap().value, Some(2.0));
+    assert_eq!(view.recent[0].sequence, 1);
+    assert_eq!(session.capture().unwrap().end, Some(End::SlotChanged));
 }

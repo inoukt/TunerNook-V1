@@ -683,38 +683,42 @@ fn show_dashboard(ui: &mut egui::Ui, view: &LiveView) {
         ));
     });
     ui.horizontal_wrapped(|ui| {
-        match snapshot
-            .slot
-            .as_ref()
-            .filter(|slot| matches!(slot.quality, Quality::Fresh | Quality::Held))
-            .and_then(|slot| slot.value)
-        {
-            Some(0.0) => {
-                ui.label("Slot 0 · stock");
-            }
-            Some(slot) => {
-                ui.label(format!("Active slot {slot:.0}"));
-            }
-            None => {
-                ui.label("Active slot unavailable");
+        if snapshot.capabilities.slot_status {
+            match snapshot
+                .slot
+                .as_ref()
+                .filter(|slot| matches!(slot.quality, Quality::Fresh | Quality::Held))
+                .and_then(|slot| slot.value)
+            {
+                Some(0.0) => {
+                    ui.label("Slot 0 · stock");
+                }
+                Some(slot) => {
+                    ui.label(format!("Active slot {slot:.0}"));
+                }
+                None => {
+                    ui.label("Active slot unavailable");
+                }
             }
         }
-        let overrides = snapshot
-            .overrides
-            .as_ref()
-            .filter(|header| header.quality == Quality::Fresh);
-        match overrides.and_then(|header| header.mask) {
-            Some(0) => {
-                ui.label("No active RAM overrides");
-            }
-            Some(mask) => {
-                ui.label(format!("Active RAM overrides · mask 0x{mask:08X}"));
-            }
-            None if snapshot.overrides.is_some() && overrides.is_none() => {
-                ui.label("RAM override status stale");
-            }
-            None => {
-                ui.label("RAM override status unavailable");
+        if snapshot.capabilities.overlay_status {
+            let overrides = snapshot
+                .overrides
+                .as_ref()
+                .filter(|header| header.quality == Quality::Fresh);
+            match overrides.and_then(|header| header.mask) {
+                Some(0) => {
+                    ui.label("No active RAM overrides");
+                }
+                Some(mask) => {
+                    ui.label(format!("Active RAM overrides · mask 0x{mask:08X}"));
+                }
+                None if snapshot.overrides.is_some() && overrides.is_none() => {
+                    ui.label("RAM override status stale");
+                }
+                None => {
+                    ui.label("RAM override status unavailable");
+                }
             }
         }
         if let Some(driver) = &snapshot.driver {
@@ -744,8 +748,14 @@ fn show_dashboard(ui: &mut egui::Ui, view: &LiveView) {
             ui.strong("Trace");
             ui.end_row();
             for &(channel, label) in DISPLAY_CHANNELS {
+                let supported = snapshot.capabilities.channels.contains(&channel);
+                if !supported && channel != Channel::Torque {
+                    continue;
+                }
                 ui.label(label);
-                let observation = sample.packet.channels.get(&channel);
+                let observation = supported
+                    .then(|| sample.packet.channels.get(&channel))
+                    .flatten();
                 show_observation(ui, observation, snapshot.as_of_ms);
                 if let Some(rate) = snapshot.channel_rate_hz.get(&channel) {
                     ui.monospace(format!("{rate:5.1} Hz"));

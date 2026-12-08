@@ -2,7 +2,7 @@ use std::mem;
 use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
-use tuner_j2534_helper::{classify, Driver, Reply, Request, Response};
+use tuner_j2534_helper::{classify, timeout_outcome, Driver, Reply, Request, Response};
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
@@ -292,10 +292,7 @@ impl OpenPort {
                 Response::Unrelated => {}
             }
         }
-        if pending {
-            return Err("ECU response remained pending past the diagnostic deadline.".into());
-        }
-        Ok(Reply::Timeout)
+        timeout_outcome(payload, pending).map_err(str::to_owned)
     }
 }
 
