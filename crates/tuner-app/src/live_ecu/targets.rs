@@ -46,7 +46,7 @@ pub(super) struct TargetProfile {
     pub(super) tolerance: f64,
     pub(super) load: Option<(f64, f64)>,
     pub(super) gear: Option<u8>,
-    pub(super) slot: u8,
+    pub(super) slot: Option<u8>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -72,8 +72,8 @@ impl TargetProfile {
         {
             return Err("target curve requires finite, strictly increasing RPM breakpoints");
         }
-        if !self.tolerance.is_finite() || self.tolerance < 0.0 || self.slot > 3 {
-            return Err("invalid tolerance or map slot");
+        if !self.tolerance.is_finite() || self.tolerance < 0.0 {
+            return Err("invalid tolerance");
         }
         if self
             .load
@@ -86,7 +86,7 @@ impl TargetProfile {
 
     fn at(&self, sample: &PullSample) -> Option<f64> {
         if sample.shifting
-            || sample.slot != Some(self.slot)
+            || sample.slot != self.slot
             || self.gear.is_some_and(|gear| sample.gear != Some(gear))
             || self.load.is_some_and(|(min, max)| {
                 !sample.load.is_some_and(|load| (min..=max).contains(&load))
@@ -169,7 +169,7 @@ mod tests {
             tolerance: 0.5,
             load: None,
             gear: None,
-            slot: 1,
+            slot: Some(1),
         }
     }
 
@@ -293,6 +293,15 @@ mod tests {
                 .compared,
             1
         );
+    }
+
+    #[test]
+    fn a_backend_without_map_slots_can_still_score_a_pull() {
+        let mut target = profile(Signal::ManifoldBoost);
+        target.slot = None;
+        let mut reading = sample(100, 3000.0, 10.0);
+        reading.slot = None;
+        assert_eq!(evaluate_pull(&[reading], &target).unwrap().compared, 1);
     }
 
     #[test]
