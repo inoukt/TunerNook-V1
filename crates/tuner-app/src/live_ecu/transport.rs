@@ -63,6 +63,7 @@ pub(crate) struct PollStats {
 pub(crate) enum EditCapability {
     #[default]
     Unavailable,
+    Verified,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
@@ -143,7 +144,7 @@ pub(crate) struct LiveSession {
     run_id: String,
     session_id: String,
     generation: u64,
-    workspace: WorkspaceBinding,
+    pub(super) workspace: WorkspaceBinding,
     recent: VecDeque<TelemetrySample>,
     slot: Option<u8>,
     capture: Option<Capture>,
@@ -327,7 +328,7 @@ impl LiveSession {
             strategy: self.strategy.clone(),
             driver: self.driver.clone(),
             capabilities: self.capabilities,
-            firmware_verified: false,
+            firmware_verified: self.capabilities.live_edit == EditCapability::Verified,
             workspace: self.workspace.clone(),
             slot: latest.packet.channels.get(&Channel::ActiveSlot).cloned(),
             overrides: self.overrides.clone().map(|mut observation| {

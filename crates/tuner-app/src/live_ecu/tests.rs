@@ -632,3 +632,112 @@ fn authorized_live_proposal_stages_a_reference_diff_and_has_no_remote_apply_rout
         );
     }
 }
+
+#[test]
+fn verified_adapter_serializes_desktop_preview_apply_and_undo() {
+    use super::edit_review::{EditCommand, EditOutcome};
+    use super::EditIntent;
+
+    let mut controller = Controller::default();
+    let (memory, adapter) = super::shadow_fixture::fixture(false);
+    controller
+        .connect(super::shadow_fixture::binding(), || Ok(adapter))
+        .unwrap();
+    until(|| controller.state.lock().unwrap().id().is_some());
+    let session_id = controller.state.lock().unwrap().id().unwrap().to_owned();
+    let intent = EditIntent {
+        session_id,
+        profile_sha256: "synthetic-profile".into(),
+        map_slot: Some(1),
+        parameter_id: "fixture-map".into(),
+        row: 0,
+        column: 1,
+        engineering_value: 42.0,
+        evidence_sequences: vec![1],
+    };
+    let command = |command| {
+        controller
+            .edit(&intent, command)
+            .unwrap()
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(
+        command(EditCommand::Prepare),
+        EditOutcome::Preview {
+            current: 20.0,
+            before: vec![20],
+            after: vec![42],
+        }
+    );
+    assert_eq!(memory.lock().unwrap().write_count(), 0);
+    assert_eq!(command(EditCommand::Apply), EditOutcome::Applied);
+    assert!(memory.lock().unwrap().write_count() > 0);
+    assert_eq!(memory.lock().unwrap().table(), [10, 42, 30, 40]);
+    assert_eq!(command(EditCommand::Undo), EditOutcome::Restored);
+    assert_eq!(memory.lock().unwrap().table(), [10, 20, 30, 40]);
+}
+
+#[test]
+fn unknown_adapter_transaction_blocks_writes_until_same_binding_reconnects() {
+    use super::edit_review::{EditCommand, EditOutcome};
+    use super::EditIntent;
+
+    let mut controller = Controller::default();
+    let (memory, adapter) = super::shadow_fixture::fixture(true);
+    let reconnect = adapter.clone();
+    controller
+        .connect(super::shadow_fixture::binding(), || Ok(adapter))
+        .unwrap();
+    until(|| controller.state.lock().unwrap().id().is_some());
+    let session_id = controller.state.lock().unwrap().id().unwrap().to_owned();
+    let mut intent = EditIntent {
+        session_id,
+        profile_sha256: "synthetic-profile".into(),
+        map_slot: Some(1),
+        parameter_id: "fixture-map".into(),
+        row: 0,
+        column: 1,
+        engineering_value: 42.0,
+        evidence_sequences: vec![1],
+    };
+    let run = |controller: &Controller, intent: &EditIntent, command| {
+        controller
+            .edit(intent, command)
+            .unwrap()
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+    };
+    let mut stale = intent.clone();
+    stale.profile_sha256 = "stale-profile".into();
+    assert!(run(&controller, &stale, EditCommand::Prepare).is_err());
+    stale.profile_sha256 = intent.profile_sha256.clone();
+    stale.map_slot = Some(2);
+    assert!(run(&controller, &stale, EditCommand::Prepare).is_err());
+    assert!(matches!(
+        run(&controller, &intent, EditCommand::Prepare),
+        Ok(EditOutcome::Preview { .. })
+    ));
+    assert!(matches!(
+        run(&controller, &intent, EditCommand::Apply),
+        Ok(EditOutcome::Unknown(_))
+    ));
+    let writes = memory.lock().unwrap().write_count();
+    assert!(run(&controller, &intent, EditCommand::Apply).is_err());
+    assert!(run(&controller, &intent, EditCommand::Reconcile).is_err());
+    assert_eq!(memory.lock().unwrap().write_count(), writes);
+    controller.disconnect(End::Disconnected);
+    until(|| controller.ready());
+    controller
+        .connect(super::shadow_fixture::binding(), || Ok(reconnect))
+        .unwrap();
+    until(|| controller.state.lock().unwrap().id().is_some());
+    intent.session_id = controller.state.lock().unwrap().id().unwrap().to_owned();
+    assert!(matches!(
+        run(&controller, &intent, EditCommand::Reconcile),
+        Ok(EditOutcome::Unknown(_))
+    ));
+    assert!(run(&controller, &intent, EditCommand::Apply).is_err());
+    assert_eq!(memory.lock().unwrap().write_count(), writes);
+}

@@ -285,6 +285,12 @@ mod helper;
 pub(crate) use edit_intent::EditIntent;
 mod medg981;
 mod owner;
+#[cfg(test)]
+mod shadow_fixture;
+#[cfg(test)]
+mod shadow_write;
+mod target_review;
+mod targets;
 mod telemetry;
 #[cfg(test)]
 mod tests;
@@ -308,6 +314,7 @@ pub(crate) struct Panel {
     profile: Option<(Profile, ProfileBinding)>,
     profile_notice: Option<String>,
     capture_notice: Option<String>,
+    target_review: target_review::TargetReview,
     edit_review: edit_review::EditReview,
     live: Controller,
     replay: Replay,
@@ -365,6 +372,7 @@ impl Panel {
                 self.show_recording(ui);
                 if let Some(view) = self.live_view(TRACE_WINDOW_MS, TRACE_LIMIT) {
                     show_dashboard(ui, &view);
+                    self.target_review.show(ui, &view);
                 }
                 ui.separator();
                 self.show_edit_review(ui, bin, xdf);

@@ -48,6 +48,7 @@ pub(crate) enum Channel {
     LaunchTicks,
     TachTimer,
     Torque,
+    DynoWheelTorque,
 }
 
 pub(crate) const DISPLAY_CHANNELS: &[(Channel, &str)] = &[
@@ -84,7 +85,7 @@ impl Channel {
             Self::Coolant | Self::ChargeAir => "°F",
             Self::Throttle => "%",
             Self::LaunchTicks | Self::TachTimer => "ticks",
-            Self::Torque => "N·m",
+            Self::Torque | Self::DynoWheelTorque => "N·m",
             _ => "raw",
         }
     }

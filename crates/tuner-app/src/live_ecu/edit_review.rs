@@ -3,18 +3,53 @@ use tuner_core::BinDocument;
 use tuner_xdf::XdfDocument;
 
 use super::edit_intent::EditScope;
-use super::transport::{EditCapability, LiveView};
+use super::transport::{EditCapability, LiveView, Snapshot};
 use super::{
     EditIntent, Panel, Quality, TelemetrySample, LIVE_AGENT_SAMPLE_LIMIT, LIVE_AGENT_WINDOW_MS,
 };
 
 const REVIEW_MS: u64 = 60_000;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EditCommand {
+    Prepare,
+    Apply,
+    Undo,
+    RevertToFlash,
+    Reconcile,
+}
+
+impl EditCommand {
+    pub(super) fn mutates(self) -> bool {
+        matches!(self, Self::Apply | Self::Undo | Self::RevertToFlash)
+    }
+}
+
+#[allow(dead_code)] // Constructed by verified write adapters once bench identity is enabled.
+#[derive(Debug, PartialEq)]
+pub(super) enum EditOutcome {
+    Preview {
+        current: f64,
+        before: Vec<u8>,
+        after: Vec<u8>,
+    },
+    Applied,
+    Restored,
+    Reverted,
+    Unchanged,
+    Unknown(String),
+}
+
 #[derive(Default)]
 pub(super) struct EditReview {
     selected_cell: Option<(String, usize, usize)>,
     value: String,
     pub(super) staged: Option<StagedEdit>,
+    applied_intent: Option<EditIntent>,
+    pending_rx: Option<(
+        EditCommand,
+        std::sync::mpsc::Receiver<Result<EditOutcome, String>>,
+    )>,
     notice: Option<String>,
 }
 
@@ -61,7 +96,7 @@ impl Panel {
             .profile
             .as_ref()
             .ok_or("Load a matching local ECU profile before staging live edits.")?;
-        let (profile_hash, slot) = current_binding(&view)
+        let (profile_hash, slot) = current_binding(&view.snapshot)
             .ok_or("The live profile or fresh map slot is unavailable. Reconnect after loading the profile.")?;
         if binding.profile_sha256 != profile_hash {
             return Err("The local ECU profile changed. Reconnect before staging.".into());
@@ -148,7 +183,7 @@ impl Panel {
             .parse()
             .map_err(|_| "Enter a finite engineering value.".to_owned())?;
         let view = self.edit_scope()?;
-        let (profile_sha256, slot) = current_binding(&view)
+        let (profile_sha256, slot) = current_binding(&view.snapshot)
             .ok_or("Load a matching local profile and connect with a known map slot.")?;
         let sample = view.recent.last().ok_or("Wait for a fresh live sample.")?;
         self.stage_edit(
@@ -206,11 +241,64 @@ impl Panel {
         } else if self.edit_review.staged.is_none() {
             ui.label("Select one cell in a table and choose Cells → Review live edit.");
         }
+        if let Some((cmd, rx)) = &self.edit_review.pending_rx {
+            match rx.try_recv() {
+                Ok(Ok(outcome)) => {
+                    let cmd = *cmd;
+                    self.edit_review.pending_rx = None;
+                    self.edit_review.notice = Some(match outcome {
+                        EditOutcome::Preview {
+                            current,
+                            before,
+                            after,
+                        } => format!(
+                            "ECU preview: {current} ({} → {})",
+                            formatted_bytes(&before),
+                            formatted_bytes(&after)
+                        ),
+                        EditOutcome::Applied => {
+                            if let Some(staged) = self.edit_review.staged.take() {
+                                self.edit_review.applied_intent = Some(staged.intent);
+                            }
+                            "Applied and readback-verified in Shadow RAM.".into()
+                        }
+                        EditOutcome::Restored => {
+                            self.edit_review.applied_intent = None;
+                            "Undone and restored previous Shadow RAM bytes.".into()
+                        }
+                        EditOutcome::Reverted => {
+                            self.edit_review.applied_intent = None;
+                            self.edit_review.staged = None;
+                            "Reverted Shadow RAM overlay to Flash.".into()
+                        }
+                        EditOutcome::Unchanged => {
+                            format!("{cmd:?}: ECU Shadow RAM is unchanged.")
+                        }
+                        EditOutcome::Unknown(detail) => {
+                            format!("Unknown transaction state: {detail}")
+                        }
+                    });
+                }
+                Ok(Err(error)) => {
+                    self.edit_review.pending_rx = None;
+                    self.edit_review.notice = Some(error);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.edit_review.pending_rx = None;
+                    self.edit_review.notice =
+                        Some("Live adapter worker disconnected during edit.".into());
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let busy = self.edit_review.pending_rx.is_some();
+        let verified = capability == EditCapability::Verified;
         if let Some(edit) = &self.edit_review.staged {
             let current = view.as_ref().is_some_and(|view| edit.matches(view));
+            let intent_clone = edit.intent.clone();
             ui.strong(if !current {
                 "Expired · stage again with current evidence"
-            } else if capability == EditCapability::Unavailable {
+            } else if !verified {
                 "Unavailable · reference preview"
             } else {
                 "Pending desktop approval"
@@ -249,12 +337,63 @@ impl Panel {
                     ));
                 }
             });
+            let can_run = verified && current && !busy;
+            let mut dispatch = None;
+            let mut discard = false;
             ui.horizontal_wrapped(|ui| {
-                ui.add_enabled(false, egui::Button::new("Apply to Shadow RAM"));
+                if ui
+                    .add_enabled(can_run, egui::Button::new("Preview ECU"))
+                    .clicked()
+                {
+                    dispatch = Some(EditCommand::Prepare);
+                }
+                if ui
+                    .add_enabled(can_run, egui::Button::new("Apply to Shadow RAM"))
+                    .clicked()
+                {
+                    dispatch = Some(EditCommand::Apply);
+                }
+                if ui
+                    .add_enabled(verified && !busy, egui::Button::new("Reconcile"))
+                    .clicked()
+                {
+                    dispatch = Some(EditCommand::Reconcile);
+                }
                 if ui.button("Discard").clicked() {
-                    self.edit_review.staged = None;
+                    discard = true;
                 }
             });
+            if let Some(cmd) = dispatch {
+                match self.live.edit(&intent_clone, cmd) {
+                    Ok(rx) => self.edit_review.pending_rx = Some((cmd, rx)),
+                    Err(error) => self.edit_review.notice = Some(error),
+                }
+            } else if discard {
+                self.edit_review.staged = None;
+            }
+        }
+        if let Some(applied) = self.edit_review.applied_intent.clone() {
+            let mut dispatch = None;
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(verified && !busy, egui::Button::new("Undo Shadow RAM"))
+                    .clicked()
+                {
+                    dispatch = Some(EditCommand::Undo);
+                }
+                if ui
+                    .add_enabled(verified && !busy, egui::Button::new("Revert to Flash"))
+                    .clicked()
+                {
+                    dispatch = Some(EditCommand::RevertToFlash);
+                }
+            });
+            if let Some(cmd) = dispatch {
+                match self.live.edit(&applied, cmd) {
+                    Ok(rx) => self.edit_review.pending_rx = Some((cmd, rx)),
+                    Err(error) => self.edit_review.notice = Some(error),
+                }
+            }
         }
         if let Some(notice) = &self.edit_review.notice {
             ui.colored_label(ui.visuals().warn_fg_color, notice);
@@ -266,16 +405,15 @@ impl StagedEdit {
     fn matches(&self, view: &LiveView) -> bool {
         self.expires_ms >= view.snapshot.as_of_ms
             && self.intent.session_id == view.snapshot.session_id
-            && current_binding(view).is_some_and(|(profile, slot)| {
+            && current_binding(&view.snapshot).is_some_and(|(profile, slot)| {
                 self.intent.profile_sha256 == profile && self.intent.map_slot == Some(slot)
             })
     }
 }
 
-fn current_binding(view: &LiveView) -> Option<(&str, u8)> {
-    let profile = view.snapshot.workspace.profile.as_ref()?;
-    let slot = view
-        .snapshot
+pub(super) fn current_binding(snapshot: &Snapshot) -> Option<(&str, u8)> {
+    let profile = snapshot.workspace.profile.as_ref()?;
+    let slot = snapshot
         .slot
         .as_ref()
         .filter(|observation| observation.quality == Quality::Fresh)?

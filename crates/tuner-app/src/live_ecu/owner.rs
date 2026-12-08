@@ -2,10 +2,13 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use super::edit_review::{current_binding, EditCommand, EditOutcome};
 use super::telemetry::Packet;
 use super::transport::{
-    AdapterInfo, Capabilities, End, LiveSession, ShadowObservation, Status, WorkspaceBinding,
+    AdapterInfo, Capabilities, EditCapability, End, LiveSession, ShadowObservation, Status,
+    WorkspaceBinding,
 };
+use super::EditIntent;
 
 const CONTACT_TIMEOUT_MS: u64 = 3_000;
 
@@ -28,12 +31,36 @@ pub(super) trait Adapter {
     fn poll(&mut self, now: &dyn Fn() -> u64) -> Result<PollEvent, String>;
     fn sample_published(&mut self) {}
     fn close(&mut self);
+
+    /// True only when independent ECU evidence verifies the firmware, profile and XDF.
+    fn verified_edits(&self, _workspace: &WorkspaceBinding) -> bool {
+        false
+    }
+
+    /// Resolve semantic cells in the adapter and independently recheck device identity.
+    /// Keep uncertain transaction state across reconnects.
+    fn edit(&mut self, _intent: EditIntent, _command: EditCommand) -> EditResult {
+        Err("Live edits are unavailable for this adapter.".into())
+    }
+}
+
+type EditResult = Result<EditOutcome, String>;
+struct EditJob {
+    intent: EditIntent,
+    command: EditCommand,
+    reply: mpsc::Sender<EditResult>,
+}
+
+struct Worker {
+    stop: mpsc::Sender<()>,
+    edits: mpsc::SyncSender<EditJob>,
+    thread: JoinHandle<()>,
 }
 
 pub(super) struct Controller {
     epoch: Instant,
     pub(super) state: Arc<Mutex<LiveSession>>,
-    worker: Option<(mpsc::Sender<()>, JoinHandle<()>)>,
+    worker: Option<Worker>,
 }
 
 impl Default for Controller {
@@ -55,10 +82,10 @@ impl Controller {
         if self
             .worker
             .as_ref()
-            .is_some_and(|(_, worker)| worker.is_finished())
+            .is_some_and(|worker| worker.thread.is_finished())
         {
-            if let Some((_, worker)) = self.worker.take() {
-                let _ = worker.join();
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.thread.join();
             }
         }
         self.worker.is_none()
@@ -80,6 +107,7 @@ impl Controller {
             .collect::<String>();
         self.state.lock().unwrap().begin(id, workspace, self.now());
         let (stop, stopped) = mpsc::channel();
+        let (edits, edit_jobs) = mpsc::sync_channel(1);
         let state = Arc::clone(&self.state);
         let epoch = self.epoch;
         let worker = thread::Builder::new()
@@ -93,7 +121,9 @@ impl Controller {
                         if stopped.try_recv() != Err(mpsc::TryRecvError::Empty) {
                             return;
                         }
-                        if let Err(error) = run_adapter(&mut adapter, &state, epoch, &stopped) {
+                        if let Err(error) =
+                            run_adapter(&mut adapter, &state, epoch, &stopped, &edit_jobs)
+                        {
                             fail(&state, epoch, error);
                         }
                         adapter.close();
@@ -102,7 +132,13 @@ impl Controller {
                 }
             });
         match worker {
-            Ok(worker) => self.worker = Some((stop, worker)),
+            Ok(thread) => {
+                self.worker = Some(Worker {
+                    stop,
+                    edits,
+                    thread,
+                })
+            }
             Err(error) => {
                 let mut state = self.state.lock().unwrap();
                 state.finish(End::Disconnected, self.now());
@@ -113,9 +149,30 @@ impl Controller {
         Ok(())
     }
 
+    pub(super) fn edit(
+        &self,
+        intent: &EditIntent,
+        command: EditCommand,
+    ) -> Result<mpsc::Receiver<EditResult>, String> {
+        let worker = self
+            .worker
+            .as_ref()
+            .ok_or("Connect a verified adapter first.")?;
+        let (reply, result) = mpsc::channel();
+        worker
+            .edits
+            .try_send(EditJob {
+                intent: intent.clone(),
+                command,
+                reply,
+            })
+            .map_err(|_| "The live adapter is busy or disconnected.")?;
+        Ok(result)
+    }
+
     pub(super) fn disconnect(&mut self, end: End) {
-        if let Some((stop, _)) = &self.worker {
-            let _ = stop.send(());
+        if let Some(worker) = &self.worker {
+            let _ = worker.stop.send(());
         }
         self.state.lock().unwrap().finish(end, self.now());
     }
@@ -123,9 +180,9 @@ impl Controller {
 
 impl Drop for Controller {
     fn drop(&mut self) {
-        if let Some((stop, worker)) = self.worker.take() {
-            let _ = stop.send(());
-            let _ = worker.join();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.stop.send(());
+            let _ = worker.thread.join();
         }
     }
 }
@@ -139,6 +196,7 @@ fn run_adapter(
     state: &Mutex<LiveSession>,
     epoch: Instant,
     stopped: &mpsc::Receiver<()>,
+    edit_jobs: &mpsc::Receiver<EditJob>,
 ) -> Result<(), String> {
     let now = || elapsed_ms(epoch);
     let link = adapter.open(&now)?;
@@ -147,6 +205,11 @@ fn run_adapter(
         state.strategy = Some(link.strategy);
         state.driver = Some(link.adapter);
         state.capabilities = link.capabilities;
+        state.capabilities.live_edit = if adapter.verified_edits(&state.workspace) {
+            EditCapability::Verified
+        } else {
+            EditCapability::Unavailable
+        };
     }
     let mut last_sample_ms = now();
     while stopped.try_recv() == Err(mpsc::TryRecvError::Empty) {
@@ -158,12 +221,46 @@ fn run_adapter(
             last_sample_ms = received_ms;
             adapter.sample_published();
         }
+        if let Ok(job) = edit_jobs.try_recv() {
+            let result = edit_on_worker(adapter, state, &now, job.intent, job.command);
+            let _ = job.reply.send(result);
+        }
         match stopped.recv_timeout(Duration::from_millis(5)) {
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             _ => break,
         }
     }
     Ok(())
+}
+
+fn edit_on_worker(
+    adapter: &mut impl Adapter,
+    state: &Mutex<LiveSession>,
+    now: &dyn Fn() -> u64,
+    intent: EditIntent,
+    command: EditCommand,
+) -> EditResult {
+    // Serialize disconnect and identity changes with the adapter operation.
+    let state = state.lock().unwrap();
+    let snapshot = state
+        .snapshot(now())
+        .ok_or("The live session disconnected.")?;
+    if snapshot.session_id != intent.session_id
+        || current_binding(&snapshot).is_none_or(|(hash, slot)| {
+            intent.profile_sha256 != hash || intent.map_slot != Some(slot)
+        })
+    {
+        return Err("The ECU session, profile or live map slot changed.".into());
+    }
+    if snapshot.capabilities.live_edit != EditCapability::Verified
+        || !adapter.verified_edits(&snapshot.workspace)
+    {
+        return Err("Live edits require a verified ECU adapter and firmware binding.".into());
+    }
+    if command.mutates() && state.capture().is_some_and(|capture| capture.end.is_none()) {
+        return Err("Stop recording before changing the live overlay.".into());
+    }
+    adapter.edit(intent, command)
 }
 
 pub(super) fn publish_event(state: &Mutex<LiveSession>, event: PollEvent) -> Option<u64> {
