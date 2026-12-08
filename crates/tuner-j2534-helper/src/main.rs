@@ -86,7 +86,7 @@ struct Device;
 
 #[cfg(not(all(windows, target_arch = "x86")))]
 impl Device {
-    fn request(&self, request: Request) -> Reply {
+    fn request(&mut self, request: Request) -> Reply {
         match request {
             Request::Close => Reply::Ok,
             _ => Reply::Error {
