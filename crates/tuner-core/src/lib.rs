@@ -572,18 +572,7 @@ impl<'a> Transaction<'a> {
         value: u64,
     ) -> Result<(), CoreError> {
         self.ensure_open()?;
-        validate_width(width)?;
-        if width < 8 {
-            let max = (1u64 << (width * 8)) - 1;
-            if value > max {
-                return Err(CoreError::ValueOutOfRange {
-                    value: i128::from(value),
-                    width,
-                    signed: false,
-                });
-            }
-        }
-        let bytes = encode_integer(width, endianness, value);
+        let bytes = encode_uint_bytes(width, endianness, value)?;
         self.write_bytes(offset, &bytes)
     }
 
@@ -595,20 +584,7 @@ impl<'a> Transaction<'a> {
         value: i64,
     ) -> Result<(), CoreError> {
         self.ensure_open()?;
-        validate_width(width)?;
-        let bits = width * 8;
-        if bits < 64 {
-            let min = -(1i64 << (bits - 1));
-            let max = (1i64 << (bits - 1)) - 1;
-            if value < min || value > max {
-                return Err(CoreError::ValueOutOfRange {
-                    value: i128::from(value),
-                    width,
-                    signed: true,
-                });
-            }
-        }
-        let bytes = encode_integer(width, endianness, value as u64);
+        let bytes = encode_int_bytes(width, endianness, value)?;
         self.write_bytes(offset, &bytes)
     }
 
@@ -653,6 +629,44 @@ impl Drop for Transaction<'_> {
             self.finished = true;
         }
     }
+}
+
+/// Encode an unsigned value using the same width checks as a BIN transaction.
+pub fn encode_uint_bytes(
+    width: usize,
+    endianness: Endianness,
+    value: u64,
+) -> Result<Vec<u8>, CoreError> {
+    validate_width(width)?;
+    if width < 8 && value >= 1u64 << (width * 8) {
+        return Err(CoreError::ValueOutOfRange {
+            value: i128::from(value),
+            width,
+            signed: false,
+        });
+    }
+    Ok(encode_integer(width, endianness, value))
+}
+
+/// Encode a signed value using the same width checks as a BIN transaction.
+pub fn encode_int_bytes(
+    width: usize,
+    endianness: Endianness,
+    value: i64,
+) -> Result<Vec<u8>, CoreError> {
+    validate_width(width)?;
+    let bits = width * 8;
+    if bits < 64 {
+        let limit = 1i64 << (bits - 1);
+        if !(-limit..limit).contains(&value) {
+            return Err(CoreError::ValueOutOfRange {
+                value: i128::from(value),
+                width,
+                signed: true,
+            });
+        }
+    }
+    Ok(encode_integer(width, endianness, value as u64))
 }
 
 fn encode_integer(width: usize, endianness: Endianness, value: u64) -> Vec<u8> {
