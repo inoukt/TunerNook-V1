@@ -50,6 +50,7 @@ const CAPABILITIES: Capabilities = Capabilities {
     ],
     slot_status: true,
     overlay_status: true,
+    live_edit: super::transport::EditCapability::Unavailable,
 };
 
 pub(super) const TEL1_V2: Layout = Layout {

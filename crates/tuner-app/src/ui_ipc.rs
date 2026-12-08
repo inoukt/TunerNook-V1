@@ -43,6 +43,8 @@ pub(crate) struct UiIpcRequest {
     #[serde(default)]
     pub live_trace: Option<LiveTraceRequest>,
     #[serde(default)]
+    pub live_edit: Option<crate::live_ecu::EditIntent>,
+    #[serde(default)]
     pub command: Option<String>,
     #[serde(default)]
     pub path: Option<PathBuf>,
@@ -162,6 +164,7 @@ impl UiIpcRequest {
             agent_task: None,
             task_id: None,
             live_trace: None,
+            live_edit: None,
             command: None,
             path: None,
             semantic_id: (!semantic_id.is_empty()).then(|| semantic_id.to_string()),
@@ -654,16 +657,21 @@ fn serve_connection(
 
 fn parse_request(line: &str) -> serde_json::Result<UiIpcRequest> {
     let request: UiIpcRequest = serde_json::from_str(line)?;
-    if request.action.trim() == "live_telemetry" {
+    let payload_field = match request.action.trim() {
+        "live_telemetry" => Some("live_trace"),
+        "live_edit_proposal" => Some("live_edit"),
+        _ => None,
+    };
+    if let Some(payload_field) = payload_field {
         let fields: serde_json::Map<String, Value> = serde_json::from_str(line)?;
         if fields.keys().any(|field| {
             !matches!(
                 field.as_str(),
-                "protocol" | "token" | "request_id" | "action" | "task_id" | "live_trace"
-            )
+                "protocol" | "token" | "request_id" | "action" | "task_id"
+            ) && field != payload_field
         }) {
             return Err(serde::de::Error::custom(
-                "live_telemetry accepts only a task ID and trace bounds.",
+                "Live ECU actions accept only a task ID and their typed payload.",
             ));
         }
     }
@@ -799,6 +807,7 @@ mod tests {
                 agent_task: None,
                 task_id: None,
                 live_trace: None,
+                live_edit: None,
                 command: None,
                 path: None,
                 semantic_id: None,

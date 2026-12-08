@@ -367,3 +367,21 @@ Requests are queued onto the UI thread, so edits, table focus, persistence, and 
 effects have one source of truth. Responses include `ok`, `message`, and, when useful, a
 structured `data` snapshot. The server accepts multiple requests on one connection and closes
 its manifest when the app exits normally.
+
+### Stage a live ECU edit
+
+A running **Tuning Help** or **Automation Editing** task with desktop-approved live
+telemetry access can submit one engineering-value proposal for the current ECU
+session. Load the matching profile in Live ECU and read a recent trace before
+submitting the proposal. Use the snapshot session ID, profile SHA-256, and fresh
+active slot. Specify zero-based XDF cell coordinates and cite one to sixteen distinct
+sample sequence IDs from the current bounded live trace.
+
+```json
+{"protocol":"tuner-ui/v1","token":"…","request_id":"live-edit-1","action":"live_edit_proposal","task_id":"<running-task-id>","live_edit":{"session_id":"<snapshot-session-id>","profile_sha256":"<snapshot-profile-sha256>","map_slot":1,"parameter_id":"table:uid:example","row":0,"column":1,"engineering_value":0.82,"evidence_sequences":[31,32]}}
+```
+
+A successful response opens the staged diff in **Live ECU**. The operator reviews
+the proposed value and cited samples there. OpenPort runs in read-only observe
+mode while ECU firmware and layout identity remain unverified. Applying, undoing,
+or reverting an ECU edit requires desktop controls.

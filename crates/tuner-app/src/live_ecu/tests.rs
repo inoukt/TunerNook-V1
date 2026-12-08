@@ -548,3 +548,87 @@ fn first_observed_slot_replaces_a_streaming_session_bound_to_unknown_slot() {
     assert_eq!(view.recent[0].sequence, 1);
     assert_eq!(session.capture().unwrap().end, Some(End::SlotChanged));
 }
+
+#[test]
+fn authorized_live_proposal_stages_a_reference_diff_and_has_no_remote_apply_route() {
+    let xdf = tuner_xdf::XdfDocument::parse(
+        br#"<XDFFORMAT><XDFTABLE uniqueid="map"><title>Example</title><XDFAXIS id="z"><EMBEDDEDDATA mmedaddress="0x0" mmedelementsizebits="8" mmedrowcount="1" mmedcolcount="1"/><MATH equation="X"/></XDFAXIS></XDFTABLE></XDFFORMAT>"#,
+    ).unwrap();
+    let bin = tuner_core::BinDocument::from_bytes(vec![10]);
+    let parameter_id = &xdf.parameters[0].semantic_id;
+    let profile_bytes = json!({
+        "version": 1, "ecu": "Synthetic ECU",
+        "bin_sha256": tuner_core::sha256_hex(bin.bytes()),
+        "xdf_sha256": xdf.exact_sha256,
+        "entries": [{"id": parameter_id, "rows": 1, "columns": 1,
+            "encoding": "u8", "byte_order": "little", "column_major": false,
+            "offset": 100, "length": 1}]
+    })
+    .to_string();
+    let profile = super::validate_profile(profile_bytes.as_bytes(), &bin, &xdf).unwrap();
+    let profile_sha256 = tuner_core::sha256_hex(profile_bytes.as_bytes());
+    let binding = super::ProfileBinding {
+        profile_sha256: profile_sha256.clone(),
+        reference_bin_sha256: tuner_core::sha256_hex(bin.bytes()),
+        xdf_sha256: xdf.exact_sha256.clone(),
+    };
+    let request: UiIpcRequest = serde_json::from_value(json!({
+        "action": "live_edit_proposal",
+        "task_id": "replaced below",
+        "live_edit": {"session_id": "session-a", "profile_sha256": profile_sha256,
+            "map_slot": 0, "parameter_id": parameter_id, "row": 0, "column": 0,
+            "engineering_value": 42, "evidence_sequences": [1]}
+    }))
+    .unwrap();
+    let mut app = TunerApp::headless();
+    app.live_ecu.profile = Some((profile, binding.clone()));
+    app.workspace
+        .set_documents(Some(bin), Some(xdf), None, None);
+    {
+        let mut state = app.live_ecu.live.state.lock().unwrap();
+        state.begin(
+            "session-a".into(),
+            WorkspaceBinding {
+                xdf_sha256: Some(binding.xdf_sha256.clone()),
+                profile: Some(binding),
+            },
+            0,
+        );
+        assert!(state.publish(decode_tel1(&fixture(1), 0).unwrap(), 0));
+    }
+    let task = app
+        .agent_tasks
+        .start(
+            crate::AgentCapability::TuningHelp,
+            "Review one live cell".into(),
+            Default::default(),
+        )
+        .unwrap();
+    app.agent_tasks
+        .approve_start(&task, AgentTaskLevel::Quick)
+        .unwrap();
+    let request = UiIpcRequest {
+        task_id: Some(task.clone()),
+        ..request
+    };
+    assert!(!app.handle_ui_ipc_request(&request).ok);
+    app.agent_tasks
+        .request_live_telemetry(&task, "session-a")
+        .unwrap();
+    app.agent_tasks
+        .allow_live_telemetry(&task, "session-a")
+        .unwrap();
+    let response = app.handle_ui_ipc_request(&request);
+    assert!(response.ok, "{}", response.message);
+    assert!(app.live_ecu.open);
+    assert_eq!(app.workspace.bin.as_ref().unwrap().bytes(), [10]);
+    for action in ["apply_shadow_ram", "undo_shadow_ram", "revert_to_flash"] {
+        assert!(
+            !app.handle_ui_ipc_request(&UiIpcRequest {
+                action: action.into(),
+                ..request.clone()
+            })
+            .ok
+        );
+    }
+}

@@ -2,7 +2,8 @@
 
 const MAX_EVIDENCE: usize = 16;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct EditIntent {
     pub(crate) session_id: String,
     pub(crate) profile_sha256: String,

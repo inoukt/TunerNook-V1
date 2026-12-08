@@ -10214,6 +10214,27 @@ impl TunerApp {
                     }
                 }
             }
+            "live_edit_proposal" => {
+                let error = |message: &str| ui_ipc::UiIpcResponse::error(Some(request), action, message);
+                let (Some(task_id), Some(intent)) = (request.task_id.as_deref(), request.live_edit.as_ref()) else {
+                    return error("A live proposal requires a task ID and a typed live edit.");
+                };
+                self.live_ecu.sync_xdf(self.workspace.xdf.as_ref());
+                let session = self.live_ecu.active_session_id();
+                self.agent_tasks.revoke_live_telemetry(session.as_deref());
+                if session.as_deref() != Some(intent.session_id.as_str()) {
+                    return error("The live ECU session changed. Request live telemetry again.");
+                }
+                if let Err(reason) = self.agent_tasks.authorize_live_proposal(task_id, &intent.session_id) {
+                    return error(&reason.message);
+                }
+                match self.live_ecu.stage_agent(
+                    task_id, intent.clone(), self.workspace.bin.as_ref(), self.workspace.xdf.as_ref(),
+                ) {
+                    Ok(()) => ui_ipc::UiIpcResponse::ok(request, "Live proposal staged for desktop review.", None),
+                    Err(reason) => error(&reason),
+                }
+            }
             "live_telemetry" => {
                 let error = |message: &str| ui_ipc::UiIpcResponse::error(Some(request), action, message);
                 if request.path.is_some() || request.byte_offset.is_some()
@@ -14630,6 +14651,18 @@ impl TunerApp {
             });
             self.command_button(ui, "edit.clamp-cells");
         });
+        if mode == CompareValueMode::Destination && selection_count == 1 {
+            if let (Some(id), Some(cell)) = (
+                self.workspace.selected_semantic_id.as_deref(),
+                self.workspace.selected_cell_range(),
+            ) {
+                if ui.button("Review live edit…").clicked() {
+                    self.live_ecu
+                        .select_live_cell(id, cell.focus.0, cell.focus.1);
+                    ui.close();
+                }
+            }
+        }
         if let Some(semantic_id) = self.workspace.selected_semantic_id.clone() {
             ui.separator();
             let edit_xdf = ui.button("Edit XDF definition…");

@@ -58,11 +58,19 @@ pub(crate) struct PollStats {
     pub(crate) malformed_frames: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum EditCapability {
+    #[default]
+    Unavailable,
+}
+
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub(crate) struct Capabilities {
     pub(crate) channels: &'static [Channel],
     pub(crate) slot_status: bool,
     pub(crate) overlay_status: bool,
+    pub(crate) live_edit: EditCapability,
 }
 
 #[derive(Clone, Debug, Serialize)]

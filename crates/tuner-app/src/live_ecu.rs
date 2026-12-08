@@ -279,7 +279,10 @@ const DEMO: [Sample; 3] = [
     },
 ];
 
+mod edit_intent;
+mod edit_review;
 mod helper;
+pub(crate) use edit_intent::EditIntent;
 mod medg981;
 mod owner;
 mod telemetry;
@@ -305,6 +308,7 @@ pub(crate) struct Panel {
     profile: Option<(Profile, ProfileBinding)>,
     profile_notice: Option<String>,
     capture_notice: Option<String>,
+    edit_review: edit_review::EditReview,
     live: Controller,
     replay: Replay,
     started_at: Option<f64>,
@@ -362,6 +366,8 @@ impl Panel {
                 if let Some(view) = self.live_view(TRACE_WINDOW_MS, TRACE_LIMIT) {
                     show_dashboard(ui, &view);
                 }
+                ui.separator();
+                self.show_edit_review(ui, bin, xdf);
                 ui.separator();
                 ui.collapsing("Synthetic replay", |ui| self.show_replay(ui));
             });

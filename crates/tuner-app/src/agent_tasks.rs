@@ -467,6 +467,32 @@ impl AgentTaskStore {
         Ok(false)
     }
 
+    pub(crate) fn authorize_live_proposal(
+        &self,
+        task_id: &str,
+        session_id: &str,
+    ) -> Result<(), AgentTaskError> {
+        let task = self
+            .records
+            .get(task_id)
+            .ok_or_else(|| task_error("unknown task"))?;
+        if task.status != AgentTaskStatus::Running
+            || !matches!(
+                task.capability,
+                AgentCapability::TuningHelp | AgentCapability::AutomationEditing
+            )
+            || !self
+                .live_access
+                .get(task_id)
+                .is_some_and(|access| access.approved && access.session_id == session_id)
+        {
+            return Err(task_error(
+                "A running tuning or automation task with desktop live-telemetry authorization is required.",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn pending_live_session(&self, task_id: &str) -> Option<&str> {
         let task = self.records.get(task_id)?;
         if task.status != AgentTaskStatus::Running {

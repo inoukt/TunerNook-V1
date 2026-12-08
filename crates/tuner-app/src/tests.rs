@@ -4382,6 +4382,7 @@ fn ui_ipc_dispatches_through_the_existing_command_registry() {
         agent_task: None,
         task_id: None,
         live_trace: None,
+        live_edit: None,
         command: Some("view.debug-report".to_string()),
         path: None,
         semantic_id: None,
